@@ -292,7 +292,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         self.max_decode_query_len = max_decode_query_len(vllm_config)
         cache_dtype = vllm_config.cache_config.cache_dtype
         supported: tuple[str, ...] = ("auto", "bfloat16")
-        if current_platform.is_device_capability_family(120):
+        if current_platform.is_device_capability_family(120) or current_platform.is_device_capability_family(89):
             supported += ("float16", "fp8", "fp8_e4m3")
         if cache_dtype not in supported:
             raise ValueError(f"Inkling2 KV cache dtype must be one of {supported}")

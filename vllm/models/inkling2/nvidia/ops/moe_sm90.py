@@ -249,6 +249,21 @@ class HummingExperts:
                 return config["block_shape"][0]
         return _DEFAULT_BLOCK_M
 
+    def offload_weights_to_cpu(self) -> int:
+        """Move repacked Humming expert tensors to UVA-mapped pinned host RAM (standard vLLM UVA offload)."""
+        from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
+
+        freed = 0
+        self._cpu_backing = []
+        for name, tdict in self.tensors.items():
+            for k, t in list(tdict.items()):
+                if isinstance(t, torch.Tensor) and t.is_cuda:
+                    freed += t.numel() * t.element_size()
+                    cpu_t = t.to("cpu", non_blocking=False).pin_memory()
+                    self._cpu_backing.append(cpu_t)
+                    tdict[k] = get_accelerator_view_from_cpu_tensor(cpu_t)
+        return freed
+
     def _gemm(
         self,
         name: str,

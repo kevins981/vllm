@@ -177,6 +177,21 @@ class Inkling2LoopModel(Inkling2Model):
             (queries[:, 0], kv_queries[:, 0], kv_queries[:, 1], queries[:, 1]), 1
         )
         self.message_queries.copy_(stacked * self.hidden_size**-0.5)
+        import os
+        offload_gb = float(os.environ.get("INKLING2_OFFLOAD_GB", "0"))
+        if offload_gb > 0:
+            target_bytes = int(offload_gb * (1024**3))
+            freed = 0
+            offloaded_ids = []
+            for lid in range(len(self.layers) - 1, -1, -1):
+                if freed >= target_bytes:
+                    break
+                h = getattr(self.layers[lid].mlp.experts, "humming", None)
+                if h is not None and hasattr(h, "offload_weights_to_cpu"):
+                    freed += h.offload_weights_to_cpu()
+                    offloaded_ids.append(lid)
+            torch.cuda.empty_cache()
+            print(f"[Inkling2Loop] UVA-offloaded tail layers {sorted(offloaded_ids)} ({freed/1024**3:.2f} GiB)")
 
     def _make_layer(
         self,

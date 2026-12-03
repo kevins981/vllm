@@ -321,10 +321,46 @@ class SessionKVStore:
             "completed_sessions": dict(self.completed_telemetry),
         }
 
+    def evict_oldest_idle_session(
+        self, block_pool: BlockPool, exclude_sid: str | None = None
+    ) -> bool:
+        """Emergency OOM valve: evict the oldest pinned session to prevent deadlock."""
+        candidates = [
+            (st.last_active_ts, sid)
+            for sid, st in self.sessions.items()
+            if sid != exclude_sid and (st.blocks or st.prefill_ckpt_blocks)
+        ]
+        if not candidates:
+            return False
+        candidates.sort()
+        victim_sid = candidates[0][1]
+        logger.warning(
+            "KV pressure deadlock guard: evicting oldest pinned session %s",
+            victim_sid,
+        )
+        self.free_session(victim_sid, block_pool)
+        return True
+
+    @staticmethod
+    def _trim_group_blocks(
+        mgr: Any,
+        grp: Sequence[KVCacheBlock],
+        l_tokens: int,
+        null_block: KVCacheBlock,
+    ) -> list[KVCacheBlock]:
+        """Keep only live blocks up to `l_tokens`, replacing pre-window SWA/conv blocks with null_block."""
+        n_blks = min(cdiv(l_tokens, mgr.block_size), len(grp))
+        if isinstance(mgr, SlidingWindowManager):
+            skip_blks = min(
+                mgr.get_num_skipped_tokens(l_tokens) // mgr.block_size, n_blks
+            )
+            return [null_block] * skip_blks + list(grp[skip_blks:n_blks])
+        return list(grp[:n_blks])
+
     def save_prefill_checkpoint(
         self, request: Request, kv_cache_manager: KVCacheManager
     ) -> None:
-        """Pin SWA/conv blocks at P_{t-1} right after prefill finishes."""
+        """Pin ONLY live in-window SWA/conv blocks at P_{t-1} right after prefill finishes."""
         sid = request.kv_session_id
         if not sid or request._kv_session_ckpt_saved:
             return
@@ -333,13 +369,14 @@ class SessionKVStore:
         if not blocks.blocks:
             return
         managers = kv_cache_manager.coordinator.single_type_managers
+        null_blk = kv_cache_manager.block_pool.null_block
         ckpt: list[list[KVCacheBlock]] = []
         to_touch: list[KVCacheBlock] = []
         for gid, grp in enumerate(blocks.blocks):
             if isinstance(managers[gid], SlidingWindowManager):
-                # Keep exact list up to cdiv(num_prompt_tokens, block_size)
-                n_blks = cdiv(request.num_prompt_tokens, managers[gid].block_size)
-                grp_copy = list(grp[:n_blks])
+                grp_copy = self._trim_group_blocks(
+                    managers[gid], grp, request.num_prompt_tokens, null_blk
+                )
                 ckpt.append(grp_copy)
                 for b in grp_copy:
                     if not b.is_null:
@@ -379,11 +416,13 @@ class SessionKVStore:
             l_cached = min(l_cached, max_finalized)
         if l_cached <= 0:
             return
+        null_blk = kv_cache_manager.block_pool.null_block
         pinned_groups: list[list[KVCacheBlock]] = []
         to_touch: list[KVCacheBlock] = []
         for gid, grp in enumerate(blocks.blocks):
-            n_blks = cdiv(l_cached, managers[gid].block_size)
-            grp_copy = list(grp[:n_blks])
+            grp_copy = self._trim_group_blocks(
+                managers[gid], grp, l_cached, null_blk
+            )
             pinned_groups.append(grp_copy)
             for b in grp_copy:
                 if not b.is_null:

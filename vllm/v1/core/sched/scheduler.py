@@ -1146,6 +1146,14 @@ class Scheduler(SchedulerInterface):
                             request, self.kv_cache_manager
                         )
                         if prep == "DEFER":
+                            if (
+                                not self.running
+                                and self.kv_session_store.evict_oldest_idle_session(
+                                    self.kv_cache_manager.block_pool,
+                                    exclude_sid=request.kv_session_id,
+                                )
+                            ):
+                                continue
                             skip_request(request_queue)
                             continue
                         if prep is not None:
@@ -1551,6 +1559,17 @@ class Scheduler(SchedulerInterface):
                     # manager
                     if request.has_encoder_inputs:
                         self.encoder_cache_manager.free(request)
+
+                    # Deadlock guard: if nothing is running and pinned idle sessions
+                    # are holding blocks, evict the oldest idle session and retry.
+                    if (
+                        not self.running
+                        and self.kv_session_store.evict_oldest_idle_session(
+                            self.kv_cache_manager.block_pool,
+                            exclude_sid=request.kv_session_id,
+                        )
+                    ):
+                        continue
                     break
 
                 if prepared_session_turn is not None:

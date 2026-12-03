@@ -89,6 +89,7 @@ class SessionState:
     total_prefilled_tokens: int = 0
     total_suffix_reprefilled_tokens: int = 0
     total_compactions: int = 0
+    session_resets: int = 0
     last_compaction_ms: float = 0.0
 
     def to_telemetry_dict(self) -> dict[str, Any]:
@@ -106,6 +107,7 @@ class SessionState:
             "total_prefilled_tokens": self.total_prefilled_tokens,
             "total_suffix_reprefilled_tokens": self.total_suffix_reprefilled_tokens,
             "total_compactions": self.total_compactions,
+            "session_resets": self.session_resets,
             "has_evicted": self.has_evicted,
         }
 
@@ -245,6 +247,7 @@ class SessionKVStore:
     def __init__(self, idle_ttl_s: float = 900.0) -> None:
         self.sessions: dict[str, SessionState] = {}
         self.completed_telemetry: dict[str, dict[str, Any]] = {}
+        self._prior_telemetry: dict[str, dict[str, Any]] = {}
         self.idle_ttl_s = idle_ttl_s
         self._last_sweep_ts = time.monotonic()
 
@@ -284,7 +287,7 @@ class SessionKVStore:
             self.free_session(sid, block_pool)
 
     def free_session(
-        self, session_id: str, block_pool: BlockPool
+        self, session_id: str, block_pool: BlockPool, *, is_reset: bool = False
     ) -> dict[str, Any] | None:
         st = self.sessions.pop(session_id, None)
         if st is None:
@@ -297,7 +300,22 @@ class SessionKVStore:
         st.blocks = []
         st.prefill_ckpt_blocks = None
         telem = st.to_telemetry_dict()
-        self.completed_telemetry[session_id] = telem
+        if is_reset:
+            self._prior_telemetry[session_id] = {
+                "turns": st.turns,
+                "peak_live_blocks_g11": st.peak_live_blocks_g11,
+                "sum_live_blocks_g11": st.sum_live_blocks_g11,
+                "total_evicted_tokens": st.total_evicted_tokens,
+                "total_reclaimed_blocks_g11": st.total_reclaimed_blocks_g11,
+                "total_prefilled_tokens": st.total_prefilled_tokens,
+                "total_suffix_reprefilled_tokens": st.total_suffix_reprefilled_tokens,
+                "total_compactions": st.total_compactions,
+                "session_resets": st.session_resets + 1,
+                "has_evicted": st.has_evicted,
+            }
+        else:
+            self._prior_telemetry.pop(session_id, None)
+            self.completed_telemetry[session_id] = telem
         return telem
 
     def free_all_sessions(self, block_pool: BlockPool) -> dict[str, Any]:
@@ -338,7 +356,7 @@ class SessionKVStore:
             "KV pressure deadlock guard: evicting oldest pinned session %s",
             victim_sid,
         )
-        self.free_session(victim_sid, block_pool)
+        self.free_session(victim_sid, block_pool, is_reset=True)
         return True
 
     @staticmethod
@@ -471,22 +489,46 @@ class SessionKVStore:
             prev.peak_live_blocks_g11 = max(prev.peak_live_blocks_g11, live_g11)
             prev.sum_live_blocks_g11 += live_g11
         else:
-            self.sessions[sid] = SessionState(
-                session_id=sid,
-                last_active_ts=time.monotonic(),
-                blocks=pinned_groups,
-                num_cached_tokens=l_cached,
-                prefill_len=request.num_prompt_tokens,
-                generated_tokens=gen_tokens,
-                prefill_ckpt_blocks=request._kv_session_ckpt_blocks,
-                prefix_tokens=prefix_tokens,
-                messages=msg_entries,
-                has_evicted=bool(request._kv_session_has_evicted),
-                turns=1,
-                peak_live_blocks_g11=live_g11,
-                sum_live_blocks_g11=live_g11,
-                total_prefilled_tokens=request.num_prompt_tokens,
-            )
+            prior = self._prior_telemetry.pop(sid, None)
+            if prior is not None:
+                self.sessions[sid] = SessionState(
+                    session_id=sid,
+                    last_active_ts=time.monotonic(),
+                    blocks=pinned_groups,
+                    num_cached_tokens=l_cached,
+                    prefill_len=request.num_prompt_tokens,
+                    generated_tokens=gen_tokens,
+                    prefill_ckpt_blocks=request._kv_session_ckpt_blocks,
+                    prefix_tokens=prefix_tokens,
+                    messages=msg_entries,
+                    has_evicted=bool(prior["has_evicted"] or request._kv_session_has_evicted),
+                    turns=prior["turns"] + 1,
+                    peak_live_blocks_g11=max(prior["peak_live_blocks_g11"], live_g11),
+                    sum_live_blocks_g11=prior["sum_live_blocks_g11"] + live_g11,
+                    total_evicted_tokens=prior["total_evicted_tokens"],
+                    total_reclaimed_blocks_g11=prior["total_reclaimed_blocks_g11"],
+                    total_prefilled_tokens=prior["total_prefilled_tokens"] + request.num_prompt_tokens,
+                    total_suffix_reprefilled_tokens=prior["total_suffix_reprefilled_tokens"],
+                    total_compactions=prior["total_compactions"],
+                    session_resets=prior["session_resets"],
+                )
+            else:
+                self.sessions[sid] = SessionState(
+                    session_id=sid,
+                    last_active_ts=time.monotonic(),
+                    blocks=pinned_groups,
+                    num_cached_tokens=l_cached,
+                    prefill_len=request.num_prompt_tokens,
+                    generated_tokens=gen_tokens,
+                    prefill_ckpt_blocks=request._kv_session_ckpt_blocks,
+                    prefix_tokens=prefix_tokens,
+                    messages=msg_entries,
+                    has_evicted=bool(request._kv_session_has_evicted),
+                    turns=1,
+                    peak_live_blocks_g11=live_g11,
+                    sum_live_blocks_g11=live_g11,
+                    total_prefilled_tokens=request.num_prompt_tokens,
+                )
         request._kv_session_ckpt_blocks = None
 
     def prepare_request(

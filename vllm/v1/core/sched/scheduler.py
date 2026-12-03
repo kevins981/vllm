@@ -1148,6 +1148,8 @@ class Scheduler(SchedulerInterface):
                         if prep == "DEFER":
                             if (
                                 not self.running
+                                and not scheduled_running_reqs
+                                and not scheduled_new_reqs
                                 and self.kv_session_store.evict_oldest_idle_session(
                                     self.kv_cache_manager.block_pool,
                                     exclude_sid=request.kv_session_id,
@@ -1579,10 +1581,12 @@ class Scheduler(SchedulerInterface):
                     if request.has_encoder_inputs:
                         self.encoder_cache_manager.free(request)
 
-                    # Deadlock guard: if nothing is running and pinned idle sessions
-                    # are holding blocks, evict the oldest idle session and retry.
+                    # Deadlock guard: ONLY fire on true Running==0 deadlock when
+                    # nothing is running or scheduled this step.
                     if (
                         not self.running
+                        and not scheduled_running_reqs
+                        and not scheduled_new_reqs
                         and self.kv_session_store.evict_oldest_idle_session(
                             self.kv_cache_manager.block_pool,
                             exclude_sid=request.kv_session_id,

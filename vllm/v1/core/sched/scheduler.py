@@ -1524,28 +1524,47 @@ class Scheduler(SchedulerInterface):
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
                 num_tokens_past_hit = max(num_new_tokens - num_replay_tokens, 0)
-                new_blocks = self.kv_cache_manager.allocate_slots(
-                    request,
-                    num_tokens_past_hit,
-                    num_new_computed_tokens=num_new_local_computed_tokens,
-                    new_computed_blocks=new_computed_blocks,
-                    num_lookahead_tokens=effective_lookahead_tokens,
-                    num_external_computed_tokens=num_external_computed_tokens,
-                    delay_cache_blocks=load_kv_async
-                    or (
-                        prepared_session_turn is not None
-                        and prepared_session_turn.disable_apc
-                    ),
-                    skip_zeroing_group_ids=(
-                        self.connector.get_loaded_kv_cache_group_ids(request)
-                        if load_kv_async and self.connector is not None
-                        else ()
-                    ),
-                    num_encoder_tokens=num_encoder_tokens,
-                    full_sequence_must_fit=self.scheduler_reserve_full_isl,
-                    reserved_blocks=reserved_blocks,
-                    has_scheduled_reqs=bool(self.running),
-                )
+                while True:
+                    new_blocks = self.kv_cache_manager.allocate_slots(
+                        request,
+                        num_tokens_past_hit,
+                        num_new_computed_tokens=num_new_local_computed_tokens,
+                        new_computed_blocks=new_computed_blocks,
+                        num_lookahead_tokens=effective_lookahead_tokens,
+                        num_external_computed_tokens=num_external_computed_tokens,
+                        delay_cache_blocks=load_kv_async
+                        or (
+                            prepared_session_turn is not None
+                            and prepared_session_turn.disable_apc
+                        ),
+                        skip_zeroing_group_ids=(
+                            self.connector.get_loaded_kv_cache_group_ids(request)
+                            if load_kv_async and self.connector is not None
+                            else ()
+                        ),
+                        num_encoder_tokens=num_encoder_tokens,
+                        full_sequence_must_fit=self.scheduler_reserve_full_isl,
+                        reserved_blocks=reserved_blocks,
+                        has_scheduled_reqs=bool(self.running),
+                    )
+                    if (
+                        new_blocks is None
+                        and not load_kv_async
+                        and self.scheduler_config.enable_chunked_prefill
+                        and not request.has_encoder_inputs
+                        and not self.need_mamba_block_aligned_split
+                        and num_tokens_past_hit > 256
+                        and num_new_tokens > 256
+                    ):
+                        # Halve prefill chunk size under KV pressure to shrink
+                        # transient conv/SWA prefill allocation before evicting
+                        # pinned sessions.
+                        num_new_tokens = max(256, num_new_tokens // 2)
+                        num_tokens_past_hit = max(
+                            num_new_tokens - num_replay_tokens, 0
+                        )
+                        continue
+                    break
 
                 if new_blocks is None:
                     # The request cannot be scheduled.

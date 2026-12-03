@@ -351,8 +351,9 @@ class SessionKVStore:
         """Keep only live blocks up to `l_tokens`, replacing pre-window SWA/conv blocks with null_block."""
         n_blks = min(cdiv(l_tokens, mgr.block_size), len(grp))
         if isinstance(mgr, SlidingWindowManager):
-            skip_blks = min(
-                mgr.get_num_skipped_tokens(l_tokens) // mgr.block_size, n_blks
+            skip_blks = max(
+                0,
+                min(mgr.get_num_skipped_tokens(l_tokens) // mgr.block_size, n_blks) - 1,
             )
             return [null_block] * skip_blks + list(grp[skip_blks:n_blks])
         return list(grp[:n_blks])

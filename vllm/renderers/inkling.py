@@ -33,6 +33,7 @@ from .inkling_encoding import (
     OPTIONAL_SPECIAL_TOKENS,
     SPECIAL_TOKEN_SPELLINGS,
     render_inkling2_messages,
+    render_inkling2_messages_with_meta,
     render_inkling_messages,
 )
 from .inputs import DictPrompt
@@ -230,3 +231,30 @@ class InklingRenderer(BaseRenderer[HfTokenizer]):
             prompt["multi_modal_uuids"] = mm_uuids
 
         return conversation, prompt
+
+    def render_inkling2_meta(
+        self,
+        messages: list[ChatCompletionMessageParam],
+        params: ChatParams,
+        need_offsets_for: set[int] | None = None,
+    ) -> tuple[list[int], dict] | None:
+        """Render Inkling2 messages with per-message slices & birth tool char offsets."""
+        if not self._is_inkling2:
+            return None
+        kwargs = params.chat_template_kwargs or {}
+        hf_tok = self.get_tokenizer()
+        # HfTokenizer wraps the underlying transformers PreTrainedTokenizerFast on `.tokenizer`
+        raw_hf = getattr(hf_tok, "tokenizer", hf_tok)
+        return render_inkling2_messages_with_meta(
+            messages,
+            self._inkling_tokenizer,
+            hf_tokenizer=raw_hf,
+            need_offsets_for=need_offsets_for,
+            tools=kwargs.get("tools"),
+            tool_choice=params.tool_choice,
+            parallel_tool_calls=params.parallel_tool_calls,
+            reasoning_effort=_resolve_inkling2_reasoning_effort(
+                kwargs.get("reasoning_effort")
+            ),
+            continue_final_message=bool(kwargs.get("continue_final_message")),
+        )

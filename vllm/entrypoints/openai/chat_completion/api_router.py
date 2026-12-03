@@ -85,6 +85,35 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
     )
 
 
+@router.post("/v1/kv_session/free")
+async def kv_session_free(raw_request: Request):
+    body = {}
+    try:
+        body = await raw_request.json()
+    except Exception:
+        body = {}
+    session_id = body.get("session_id")
+    free_all = bool(body.get("all", False))
+    handler = chat(raw_request)
+    if handler is not None and hasattr(handler, "_kv_session_seen_tools"):
+        if free_all:
+            handler._kv_session_seen_tools.clear()
+        elif session_id:
+            handler._kv_session_seen_tools.pop(str(session_id), None)
+    engine = raw_request.app.state.engine_client
+    res = await engine.kv_session_free(
+        session_id=str(session_id) if session_id else None, free_all=free_all
+    )
+    return JSONResponse(content=res)
+
+
+@router.get("/v1/kv_session/stats")
+async def kv_session_stats(raw_request: Request):
+    engine = raw_request.app.state.engine_client
+    res = await engine.kv_session_stats()
+    return JSONResponse(content=res)
+
+
 @router.post(
     "/v1/chat/completions/batch",
     dependencies=[Depends(validate_json_request)],

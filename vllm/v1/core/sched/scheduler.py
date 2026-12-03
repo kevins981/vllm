@@ -380,6 +380,9 @@ class Scheduler(SchedulerInterface):
                 self.cache_config.enable_mamba_shared_prefix_checkpoint
             ),
         )
+        from vllm.v1.core.kv_session import SessionKVStore
+
+        self.kv_session_store = SessionKVStore()
         # Mamba managers already account for their speculative state blocks.
         num_spec_decode_tokens = (
             1 + self.num_spec_tokens + self.num_lookahead_tokens
@@ -713,6 +716,9 @@ class Scheduler(SchedulerInterface):
         scheduled_new_reqs: list[Request] = []
         scheduled_running_reqs: list[Request] = []
         preempted_reqs: list[Request] = []
+        self.kv_session_store.sweep_expired(self.kv_cache_manager.block_pool)
+        step_kv_compact_ops: list[dict[str, Any]] = []
+        step_kv_reclaimed_blocks: list[KVCacheBlock] = []
 
         iteration_details = None
         if (
@@ -1065,7 +1071,13 @@ class Scheduler(SchedulerInterface):
             )
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
+            uncommitted_session_turn: tuple[Any, Request] | None = None
             while True:
+                if uncommitted_session_turn is not None:
+                    uncommitted_session_turn[0].abort(
+                        self.kv_cache_manager.block_pool, uncommitted_session_turn[1]
+                    )
+                    uncommitted_session_turn = None
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
                 num_running = len(self.running) + self.num_waiting_for_streaming_input
@@ -1127,24 +1139,44 @@ class Scheduler(SchedulerInterface):
                 did_prefix_cache_lookup = False
 
                 # Get already-cached tokens.
+                prepared_session_turn = None
                 if request.num_computed_tokens == 0:
-                    if request.resumable and self.num_hash_lookahead_tokens:
-                        # Resident KV can retain a discarded streaming token's
-                        # hash. Recomputing KV must use the current token sequence.
-                        request.block_hashes.clear()
-                        request.update_block_hashes()
-                    did_prefix_cache_lookup = True
-                    max_cache_hit_length = (
-                        self.aux_output_connector.max_cache_hit(request)
-                        if self.aux_output_connector is not None
-                        else None
-                    )
-                    (
-                        new_computed_blocks,
-                        num_new_local_computed_tokens,
-                        request.shared_prefix_boundary,
-                        hit_diverged,
-                    ) = self._get_local_prefix_cache_hit(request, max_cache_hit_length)
+                    if request.kv_session_id is not None:
+                        prep = self.kv_session_store.prepare_request(
+                            request, self.kv_cache_manager
+                        )
+                        if prep == "DEFER":
+                            skip_request(request_queue)
+                            continue
+                        if prep is not None:
+                            prepared_session_turn = prep
+                            uncommitted_session_turn = (prep, request)
+                            did_prefix_cache_lookup = True
+                            new_computed_blocks = prep.new_computed_blocks
+                            num_new_local_computed_tokens = prep.num_new_computed_tokens
+                            request.shared_prefix_boundary = 0
+                            hit_diverged = False
+
+                    if prepared_session_turn is None:
+                        if request.resumable and self.num_hash_lookahead_tokens:
+                            # Resident KV can retain a discarded streaming token's
+                            # hash. Recomputing KV must use the current token sequence.
+                            request.block_hashes.clear()
+                            request.update_block_hashes()
+                        did_prefix_cache_lookup = True
+                        max_cache_hit_length = (
+                            self.aux_output_connector.max_cache_hit(request)
+                            if self.aux_output_connector is not None
+                            else None
+                        )
+                        (
+                            new_computed_blocks,
+                            num_new_local_computed_tokens,
+                            request.shared_prefix_boundary,
+                            hit_diverged,
+                        ) = self._get_local_prefix_cache_hit(
+                            request, max_cache_hit_length
+                        )
 
                     # Get externally-cached tokens if using a KVConnector.
                     if self.connector is not None:
@@ -1491,7 +1523,11 @@ class Scheduler(SchedulerInterface):
                     new_computed_blocks=new_computed_blocks,
                     num_lookahead_tokens=effective_lookahead_tokens,
                     num_external_computed_tokens=num_external_computed_tokens,
-                    delay_cache_blocks=load_kv_async,
+                    delay_cache_blocks=load_kv_async
+                    or (
+                        prepared_session_turn is not None
+                        and prepared_session_turn.disable_apc
+                    ),
                     skip_zeroing_group_ids=(
                         self.connector.get_loaded_kv_cache_group_ids(request)
                         if load_kv_async and self.connector is not None
@@ -1505,12 +1541,27 @@ class Scheduler(SchedulerInterface):
 
                 if new_blocks is None:
                     # The request cannot be scheduled.
+                    if prepared_session_turn is not None:
+                        prepared_session_turn.abort(
+                            self.kv_cache_manager.block_pool, request
+                        )
+                        uncommitted_session_turn = None
 
                     # NOTE: we need to untouch the request from the encode cache
                     # manager
                     if request.has_encoder_inputs:
                         self.encoder_cache_manager.free(request)
                     break
+
+                if prepared_session_turn is not None:
+                    compact_op, reclaimed = prepared_session_turn.commit(
+                        self.kv_cache_manager.block_pool, request
+                    )
+                    uncommitted_session_turn = None
+                    if compact_op is not None:
+                        step_kv_compact_ops.append(compact_op)
+                    if reclaimed:
+                        step_kv_reclaimed_blocks.extend(reclaimed)
 
                 # KVTransfer: the connector uses this info to determine
                 # if a load is needed. Note that
@@ -1651,6 +1702,12 @@ class Scheduler(SchedulerInterface):
                         duplicate_encoder_inputs,
                     )
 
+            if uncommitted_session_turn is not None:
+                uncommitted_session_turn[0].abort(
+                    self.kv_cache_manager.block_pool, uncommitted_session_turn[1]
+                )
+                uncommitted_session_turn = None
+
             # re-queue requests skipped in this pass ahead of older skipped items.
             if step_skipped_kv_holding:
                 self.kv_holding_waiting.prepend_requests(step_skipped_kv_holding)
@@ -1744,6 +1801,10 @@ class Scheduler(SchedulerInterface):
             # do not advance the seq), and its completion implies the copies
             # have run.
             self._free_cow_retained_blocks(cow_retained_blocks, self.sched_step_seq + 1)
+        if step_kv_reclaimed_blocks:
+            self._free_cow_retained_blocks(
+                step_kv_reclaimed_blocks, self.sched_step_seq + 1
+            )
         pending_kv_cache_block_copies = kv_cache_block_copies or None
 
         # Dynamic speculative decoding: compute optimal K
@@ -1774,6 +1835,7 @@ class Scheduler(SchedulerInterface):
             new_block_ids_to_zero=self._get_new_block_ids_to_zero(),
             has_sync_kv_loads=has_sync_kv_loads,
             kv_cache_block_copies=pending_kv_cache_block_copies,
+            kv_compact_ops=step_kv_compact_ops or None,
             kv_connector_block_state=kv_connector_block_state,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             skip_drafts=not drafts_needed,
@@ -1889,6 +1951,14 @@ class Scheduler(SchedulerInterface):
             request = self.requests[req_id]
             request.num_computed_tokens += num_scheduled_token
             request.num_in_flight_tokens += num_scheduled_token
+            if (
+                request.kv_session_id is not None
+                and not request._kv_session_ckpt_saved
+                and request.num_computed_tokens >= request.num_prompt_tokens
+            ):
+                self.kv_session_store.save_prefill_checkpoint(
+                    request, self.kv_cache_manager
+                )
             if self.defer_block_free:
                 # Record the in-flight step, to fence deferred block freeing.
                 request.last_sched_seq = self.sched_step_seq
@@ -3251,8 +3321,42 @@ class Scheduler(SchedulerInterface):
 
     def _free_blocks(self, request: Request):
         assert request.is_finished()
+        if request.kv_session_id is not None:
+            self.kv_session_store.save_finished_request(
+                request, self.kv_cache_manager
+            )
         self._free_request_blocks(request)
         del self.requests[request.request_id]
+
+    def kv_session_free(
+        self, session_id: str | None = None, free_all: bool = False
+    ) -> dict[str, Any]:
+        if free_all:
+            return {
+                "freed": self.kv_session_store.free_all_sessions(
+                    self.kv_cache_manager.block_pool
+                ),
+                "stats": self.kv_session_store.get_stats(
+                    self.kv_cache_manager.block_pool
+                ),
+            }
+        telem = (
+            self.kv_session_store.free_session(
+                session_id, self.kv_cache_manager.block_pool
+            )
+            if session_id
+            else None
+        )
+        return {
+            "session_id": session_id,
+            "telemetry": telem,
+            "stats": self.kv_session_store.get_stats(
+                self.kv_cache_manager.block_pool
+            ),
+        }
+
+    def kv_session_stats(self) -> dict[str, Any]:
+        return self.kv_session_store.get_stats(self.kv_cache_manager.block_pool)
 
     @property
     def pause_state(self) -> PauseState:

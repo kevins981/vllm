@@ -1,0 +1,887 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Stateful no-recompute KV-cache span eviction for multi-turn agent sessions.
+
+Maintains pinned PagedAttention block tables per `session_id` across turns,
+projects exact character-level deletions onto cached token positions using
+birth-time offset mappings, and plans alias-safe GPU slot compaction across
+all KV cache groups (FullAttention, SWA-1024, and InklingConvState) while
+enforcing the 1,024-token SWA horizon (`end <= L_reconciled - 1024`),
+Copy-on-Write (CoW), and Automatic Prefix Caching (APC) hash safety.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+import torch
+
+from vllm.logger import init_logger
+from vllm.utils.math_utils import cdiv
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+
+if TYPE_CHECKING:
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.request import Request
+
+logger = init_logger(__name__)
+
+# Guaranteed SWA-1024 + relative-bias horizon: only spans ending at or before
+# `L_reconciled - SWA_HORIZON` are physically evicted.
+SWA_HORIZON = 1024
+COMPACT_CHUNK_SIZE = 8192
+
+
+@dataclass
+class SessionMessageEntry:
+    """Live surviving tokens and retained birth char spans for one message."""
+
+    msg_idx: int
+    role: str
+    tokens: list[int]
+    # For role == "tool": parallel to `tokens`, original birth (c0, c1) char
+    # span in original messages[msg_idx]["content"], or None for framing tokens.
+    char_spans: list[tuple[int, int] | None] | None = None
+
+    def clone(self) -> "SessionMessageEntry":
+        return SessionMessageEntry(
+            msg_idx=self.msg_idx,
+            role=self.role,
+            tokens=list(self.tokens),
+            char_spans=list(self.char_spans) if self.char_spans is not None else None,
+        )
+
+
+@dataclass
+class SessionState:
+    """Pinned KV state and telemetry for an active agent session."""
+
+    session_id: str
+    last_active_ts: float
+    # Pinned blocks per kv_cache_group (null_block for skipped leading SWA slots)
+    blocks: list[list[KVCacheBlock]]
+    # Number of valid computed tokens in `blocks`
+    num_cached_tokens: int
+    # Prompt length P_{t-1} of the turn that produced `blocks`
+    prefill_len: int
+    # Computed generated tokens G_{t-1}[:L_cached - P_{t-1}]
+    generated_tokens: list[int]
+    # Optional SWA/conv fallback checkpoint at P_{t-1} (groups 0..N-1)
+    prefill_ckpt_blocks: list[list[KVCacheBlock]] | None
+    # Leading tokens before messages[0] (e.g., tool_declare)
+    prefix_tokens: list[int]
+    # Per-message entries covering [len(prefix_tokens) .. P_{t-1})
+    messages: list[SessionMessageEntry]
+    # True once any span has been physically evicted in this session
+    has_evicted: bool = False
+    # Cumulative telemetry
+    turns: int = 0
+    peak_live_blocks_g11: int = 0
+    sum_live_blocks_g11: int = 0
+    total_evicted_tokens: int = 0
+    total_reclaimed_blocks_g11: int = 0
+    total_prefilled_tokens: int = 0
+    total_suffix_reprefilled_tokens: int = 0
+    total_compactions: int = 0
+    last_compaction_ms: float = 0.0
+
+    def to_telemetry_dict(self) -> dict[str, Any]:
+        mean_live = (
+            self.sum_live_blocks_g11 / self.turns if self.turns > 0 else 0.0
+        )
+        return {
+            "session_id": self.session_id,
+            "turns": self.turns,
+            "num_cached_tokens": self.num_cached_tokens,
+            "peak_live_blocks_g11": self.peak_live_blocks_g11,
+            "mean_live_blocks_g11": round(mean_live, 2),
+            "total_evicted_tokens": self.total_evicted_tokens,
+            "total_reclaimed_blocks_g11": self.total_reclaimed_blocks_g11,
+            "total_prefilled_tokens": self.total_prefilled_tokens,
+            "total_suffix_reprefilled_tokens": self.total_suffix_reprefilled_tokens,
+            "total_compactions": self.total_compactions,
+            "has_evicted": self.has_evicted,
+        }
+
+
+def _token_is_deleted(
+    span: tuple[int, int] | None, deleted_spans: list[tuple[int, int]]
+) -> bool:
+    if span is None:
+        return False
+    c0, c1 = span
+    if c0 >= c1:
+        return False
+    for ds, de in deleted_spans:
+        if ds <= c0 and c1 <= de:
+            return True
+    return False
+
+
+def _get_sliding_window(mgr: SlidingWindowManager) -> int:
+    sw = getattr(mgr, "sliding_window", None)
+    if sw is not None:
+        return int(sw)
+    return int(mgr.manager_config.params.sliding_window)
+
+
+def _lcp_len(a: list[int], b: list[int]) -> int:
+    n = min(len(a), len(b))
+    i = 0
+    while i < n and a[i] == b[i]:
+        i += 1
+    return i
+
+
+def _build_entries_from_meta(
+    prompt_token_ids: list[int], meta: dict[str, Any]
+) -> tuple[list[int], list[SessionMessageEntry]]:
+    """Build (prefix_tokens, entries) from renderer-emitted message metadata."""
+    msgs_meta = meta.get("messages") or []
+    if not msgs_meta:
+        return list(prompt_token_ids), []
+    first_start = int(msgs_meta[0]["start"])
+    prefix_tokens = list(prompt_token_ids[:first_start])
+    entries: list[SessionMessageEntry] = []
+    for m in msgs_meta:
+        s = int(m["start"])
+        e = int(m["end"])
+        raw_spans = m.get("char_spans")
+        spans: list[tuple[int, int] | None] | None = None
+        if raw_spans is not None:
+            spans = [
+                (int(x[0]), int(x[1])) if x is not None else None
+                for x in raw_spans
+            ]
+        entries.append(
+            SessionMessageEntry(
+                msg_idx=int(m["msg_idx"]),
+                role=str(m["role"]),
+                tokens=list(prompt_token_ids[s:e]),
+                char_spans=spans,
+            )
+        )
+    return prefix_tokens, entries
+
+
+@dataclass
+class PreparedSessionTurn:
+    """Staged session turn awaiting `allocate_slots` success or rollback."""
+
+    session: SessionState
+    new_computed_blocks: KVCacheBlocks
+    num_new_computed_tokens: int
+    compact_op: dict[str, Any] | None
+    reclaimed_blocks: list[KVCacheBlock]
+    # Newly allocated blocks (CoW + fresh SWA/conv) to free if aborted
+    newly_allocated_blocks: list[KVCacheBlock]
+    # Blocks whose APC hash must be evicted before in-place GPU writes
+    blocks_to_unhash: set[int]
+    # Old session pinned blocks to release once request adopts them
+    old_session_pins: list[KVCacheBlock]
+    old_ckpt_pins: list[KVCacheBlock]
+    # Updated message entries and metadata to store on commit
+    new_prefix_tokens: list[int]
+    new_messages: list[SessionMessageEntry]
+    new_prompt_tokens: list[int]
+    orig_prompt_tokens: list[int]
+    evicted_tokens: int
+    reclaimed_g11_blocks: int
+    prefilled_tokens: int
+    suffix_reprefilled_tokens: int
+    disable_apc: bool
+
+    def abort(self, block_pool: BlockPool, request: Request) -> None:
+        if self.newly_allocated_blocks:
+            block_pool.free_blocks(self.newly_allocated_blocks)
+        request.replace_prompt_tokens(self.orig_prompt_tokens, disable_apc=False)
+
+    def commit(
+        self, block_pool: BlockPool, request: Request
+    ) -> tuple[dict[str, Any] | None, list[KVCacheBlock]]:
+        # Evict APC hashes on any in-place modified blocks BEFORE GPU writes.
+        if self.blocks_to_unhash:
+            block_pool.evict_blocks(self.blocks_to_unhash)
+
+        # Release session's old pins on blocks that were kept (now touched by
+        # add_local_computed_blocks) and on the old prefill checkpoint.
+        if self.old_session_pins:
+            block_pool.free_blocks(self.old_session_pins)
+        if self.old_ckpt_pins:
+            block_pool.free_blocks(self.old_ckpt_pins)
+
+        # Clear session's pinned block lists until this turn finishes.
+        self.session.blocks = []
+        self.session.prefill_ckpt_blocks = None
+        self.session.prefix_tokens = self.new_prefix_tokens
+        self.session.messages = self.new_messages
+        if self.evicted_tokens > 0:
+            self.session.has_evicted = True
+            self.session.total_compactions += 1
+        self.session.total_evicted_tokens += self.evicted_tokens
+        self.session.total_reclaimed_blocks_g11 += self.reclaimed_g11_blocks
+        self.session.total_prefilled_tokens += self.prefilled_tokens
+        self.session.total_suffix_reprefilled_tokens += (
+            self.suffix_reprefilled_tokens
+        )
+        self.session.last_active_ts = time.monotonic()
+
+        # Store updated entries on request so save_finished_request has them.
+        request._kv_session_prefix_tokens = self.new_prefix_tokens
+        request._kv_session_messages = self.new_messages
+        request._kv_session_has_evicted = self.session.has_evicted
+        return self.compact_op, self.reclaimed_blocks
+
+
+class SessionKVStore:
+    """Manages pinned KV sessions and plans zero-recompute slot compaction."""
+
+    def __init__(self, idle_ttl_s: float = 900.0) -> None:
+        self.sessions: dict[str, SessionState] = {}
+        self.completed_telemetry: dict[str, dict[str, Any]] = {}
+        self.idle_ttl_s = idle_ttl_s
+        self._last_sweep_ts = time.monotonic()
+
+    def _find_full_attn_group_id(
+        self, kv_cache_manager: KVCacheManager
+    ) -> int:
+        managers = kv_cache_manager.coordinator.single_type_managers
+        for gid in range(len(managers) - 1, -1, -1):
+            if not isinstance(managers[gid], SlidingWindowManager):
+                return gid
+        return len(managers) - 1
+
+    def _collect_non_null(
+        self, block_lists: list[list[KVCacheBlock]] | None
+    ) -> list[KVCacheBlock]:
+        if not block_lists:
+            return []
+        out: list[KVCacheBlock] = []
+        for grp in block_lists:
+            for b in grp:
+                if not b.is_null:
+                    out.append(b)
+        return out
+
+    def sweep_expired(self, block_pool: BlockPool) -> None:
+        now = time.monotonic()
+        if now - self._last_sweep_ts < 30.0:
+            return
+        self._last_sweep_ts = now
+        expired = [
+            sid
+            for sid, st in self.sessions.items()
+            if (now - st.last_active_ts) > self.idle_ttl_s
+        ]
+        for sid in expired:
+            logger.info("Expiring idle KV session %s", sid)
+            self.free_session(sid, block_pool)
+
+    def free_session(
+        self, session_id: str, block_pool: BlockPool
+    ) -> dict[str, Any] | None:
+        st = self.sessions.pop(session_id, None)
+        if st is None:
+            return self.completed_telemetry.get(session_id)
+        pins = self._collect_non_null(st.blocks) + self._collect_non_null(
+            st.prefill_ckpt_blocks
+        )
+        if pins:
+            block_pool.free_blocks(pins)
+        st.blocks = []
+        st.prefill_ckpt_blocks = None
+        telem = st.to_telemetry_dict()
+        self.completed_telemetry[session_id] = telem
+        return telem
+
+    def free_all_sessions(self, block_pool: BlockPool) -> dict[str, Any]:
+        freed: dict[str, Any] = {}
+        for sid in list(self.sessions.keys()):
+            freed[sid] = self.free_session(sid, block_pool)
+        return freed
+
+    def get_stats(self, block_pool: BlockPool) -> dict[str, Any]:
+        total_blocks = block_pool.num_gpu_blocks - 1  # exclude null_block
+        free_blocks = block_pool.get_num_free_blocks()
+        return {
+            "total_blocks": total_blocks,
+            "num_free_blocks": free_blocks,
+            "num_used_blocks": total_blocks - free_blocks,
+            "usage_pct": round(block_pool.get_usage() * 100.0, 4),
+            "active_sessions": {
+                sid: st.to_telemetry_dict()
+                for sid, st in self.sessions.items()
+            },
+            "completed_sessions": dict(self.completed_telemetry),
+        }
+
+    def save_prefill_checkpoint(
+        self, request: Request, kv_cache_manager: KVCacheManager
+    ) -> None:
+        """Pin SWA/conv blocks at P_{t-1} right after prefill finishes."""
+        sid = request.kv_session_id
+        if not sid or request._kv_session_ckpt_saved:
+            return
+        request._kv_session_ckpt_saved = True
+        blocks = kv_cache_manager.get_blocks(request.request_id)
+        if not blocks.blocks:
+            return
+        managers = kv_cache_manager.coordinator.single_type_managers
+        ckpt: list[list[KVCacheBlock]] = []
+        to_touch: list[KVCacheBlock] = []
+        for gid, grp in enumerate(blocks.blocks):
+            if isinstance(managers[gid], SlidingWindowManager):
+                # Keep exact list up to cdiv(num_prompt_tokens, block_size)
+                n_blks = cdiv(request.num_prompt_tokens, managers[gid].block_size)
+                grp_copy = list(grp[:n_blks])
+                ckpt.append(grp_copy)
+                for b in grp_copy:
+                    if not b.is_null:
+                        to_touch.append(b)
+            else:
+                ckpt.append([])
+        if to_touch:
+            kv_cache_manager.block_pool.touch(to_touch)
+        request._kv_session_ckpt_blocks = ckpt
+
+    def save_finished_request(
+        self, request: Request, kv_cache_manager: KVCacheManager
+    ) -> None:
+        """Snapshot live KV blocks of a finished session turn before free()."""
+        sid = request.kv_session_id
+        if not sid or request.num_computed_tokens <= 0:
+            # Release any prefill checkpoint if request aborted early
+            if request._kv_session_ckpt_blocks:
+                pins = self._collect_non_null(request._kv_session_ckpt_blocks)
+                if pins:
+                    kv_cache_manager.block_pool.free_blocks(pins)
+                request._kv_session_ckpt_blocks = None
+            return
+
+        blocks = kv_cache_manager.get_blocks(request.request_id)
+        if not blocks.blocks:
+            return
+
+        managers = kv_cache_manager.coordinator.single_type_managers
+        # Under async scheduling, `num_computed_tokens` includes in-flight
+        # placeholder tokens not yet finalized; also exclude the final
+        # uncomputed EOS/stop token which was never fed as model input.
+        in_flight = getattr(request, "num_in_flight_tokens", 0)
+        l_cached = max(0, request.num_computed_tokens - in_flight)
+        if request.output_token_ids:
+            max_finalized = request.num_prompt_tokens + len(request.output_token_ids) - 1
+            l_cached = min(l_cached, max_finalized)
+        if l_cached <= 0:
+            return
+        pinned_groups: list[list[KVCacheBlock]] = []
+        to_touch: list[KVCacheBlock] = []
+        for gid, grp in enumerate(blocks.blocks):
+            n_blks = cdiv(l_cached, managers[gid].block_size)
+            grp_copy = list(grp[:n_blks])
+            pinned_groups.append(grp_copy)
+            for b in grp_copy:
+                if not b.is_null:
+                    to_touch.append(b)
+        if to_touch:
+            kv_cache_manager.block_pool.touch(to_touch)
+
+        full_gid = self._find_full_attn_group_id(kv_cache_manager)
+        live_g11 = sum(1 for b in pinned_groups[full_gid] if not b.is_null)
+
+        # Computed generated tokens (excluding the final uncomputed stop token)
+        n_gen_computed = max(0, l_cached - request.num_prompt_tokens)
+        gen_tokens = list(request.output_token_ids[:n_gen_computed])
+
+        # Prefix & message entries
+        if request._kv_session_messages is not None:
+            prefix_tokens = request._kv_session_prefix_tokens or []
+            msg_entries = request._kv_session_messages
+        elif request.kv_session_meta is not None:
+            prompt_ids = list(request.prompt_token_ids or [])
+            prefix_tokens, msg_entries = _build_entries_from_meta(
+                prompt_ids, request.kv_session_meta
+            )
+        else:
+            prefix_tokens = list(request.prompt_token_ids or [])
+            msg_entries = []
+
+        prev = self.sessions.get(sid)
+        if prev is not None:
+            # Free any lingering old pins
+            old_pins = self._collect_non_null(prev.blocks) + self._collect_non_null(
+                prev.prefill_ckpt_blocks
+            )
+            if old_pins:
+                kv_cache_manager.block_pool.free_blocks(old_pins)
+            prev.blocks = pinned_groups
+            prev.num_cached_tokens = l_cached
+            prev.prefill_len = request.num_prompt_tokens
+            prev.generated_tokens = gen_tokens
+            prev.prefill_ckpt_blocks = request._kv_session_ckpt_blocks
+            prev.prefix_tokens = prefix_tokens
+            prev.messages = msg_entries
+            prev.last_active_ts = time.monotonic()
+            prev.turns += 1
+            prev.peak_live_blocks_g11 = max(prev.peak_live_blocks_g11, live_g11)
+            prev.sum_live_blocks_g11 += live_g11
+        else:
+            self.sessions[sid] = SessionState(
+                session_id=sid,
+                last_active_ts=time.monotonic(),
+                blocks=pinned_groups,
+                num_cached_tokens=l_cached,
+                prefill_len=request.num_prompt_tokens,
+                generated_tokens=gen_tokens,
+                prefill_ckpt_blocks=request._kv_session_ckpt_blocks,
+                prefix_tokens=prefix_tokens,
+                messages=msg_entries,
+                has_evicted=bool(request._kv_session_has_evicted),
+                turns=1,
+                peak_live_blocks_g11=live_g11,
+                sum_live_blocks_g11=live_g11,
+                total_prefilled_tokens=request.num_prompt_tokens,
+            )
+        request._kv_session_ckpt_blocks = None
+
+    def prepare_request(
+        self,
+        request: Request,
+        kv_cache_manager: KVCacheManager,
+    ) -> PreparedSessionTurn | str | None:
+        """Prepare a waiting request belonging to an active session.
+
+        Returns:
+          - `None`: cold start (first turn of session) or incompatible shape ->
+            fall back to stock vLLM path.
+          - `"DEFER"`: temporarily not enough free blocks for compaction ->
+            scheduler should defer this request to a later step.
+          - `PreparedSessionTurn`: ready to pass to `allocate_slots`.
+        """
+        sid = request.kv_session_id
+        if not sid:
+            return None
+        session = self.sessions.get(sid)
+        if session is None or not session.blocks:
+            # Cold start (Turn 0): track initial meta on request and use stock path
+            return None
+        meta = request.kv_session_meta
+        if meta is None or request.prompt_token_ids is None:
+            return None
+
+        orig_prompt = list(request.prompt_token_ids)
+        in_prefix, in_entries = _build_entries_from_meta(orig_prompt, meta)
+        m_prev = len(session.messages)
+        if len(in_entries) < m_prev or in_prefix != session.prefix_tokens:
+            # Conversation was reset or incompatible -> free old session & cold start
+            self.free_session(sid, kv_cache_manager.block_pool)
+            return None
+
+        # Verify roles match for existing messages
+        for i in range(m_prev):
+            if in_entries[i].role != session.messages[i].role:
+                self.free_session(sid, kv_cache_manager.block_pool)
+                return None
+
+        # 1. Reconcile assistant message G_{t-1} at index m_prev (if present)
+        managers = kv_cache_manager.coordinator.single_type_managers
+        block_pool = kv_cache_manager.block_pool
+        use_ckpt = False
+        if len(in_entries) > m_prev and in_entries[m_prev].role == "assistant":
+            asst_in = in_entries[m_prev].tokens
+            lcp = _lcp_len(asst_in, session.generated_tokens)
+            l_reconciled = session.prefill_len + lcp
+            if l_reconciled < session.num_cached_tokens:
+                # Check if rolling back breaks any SlidingWindow group
+                for gid, mgr in enumerate(managers):
+                    if isinstance(mgr, SlidingWindowManager):
+                        w_keep = min(_get_sliding_window(mgr) - 1, l_reconciled)
+                        if w_keep > 0:
+                            start_blk = (l_reconciled - w_keep) // mgr.block_size
+                            if (
+                                start_blk >= len(session.blocks[gid])
+                                or session.blocks[gid][start_blk].is_null
+                            ):
+                                use_ckpt = True
+                                break
+                if use_ckpt:
+                    if session.prefill_ckpt_blocks is not None:
+                        l_reconciled = session.prefill_len
+                        lcp = 0
+                    else:
+                        # Cannot roll back safely; cold start
+                        self.free_session(sid, block_pool)
+                        return None
+            # Tail tokens to prefill: remainder of assistant message + all newer messages
+            tail_tokens = list(asst_in[lcp:])
+            for e in in_entries[m_prev + 1 :]:
+                tail_tokens.extend(e.tokens)
+            new_messages_tail = [e.clone() for e in in_entries[m_prev:]]
+        else:
+            # No new assistant message (e.g. user appended directly)
+            if session.generated_tokens:
+                if session.prefill_ckpt_blocks is not None:
+                    use_ckpt = True
+                    l_reconciled = session.prefill_len
+                else:
+                    self.free_session(sid, block_pool)
+                    return None
+            else:
+                l_reconciled = session.num_cached_tokens
+            tail_tokens = []
+            for e in in_entries[m_prev:]:
+                tail_tokens.extend(e.tokens)
+            new_messages_tail = [e.clone() for e in in_entries[m_prev:]]
+
+        # 2. Apply exact char-span deletions on past tool messages satisfying
+        #    the 1,024-token SWA horizon (`msg_tok_end <= l_reconciled - 1024`).
+        kv_edits: dict[int, list[tuple[int, int]]] = request.kv_session_edits or {}
+        horizon_limit = l_reconciled - SWA_HORIZON
+
+        updated_prev_msgs = [e.clone() for e in session.messages]
+        # Track surviving global token positions in [0 .. l_reconciled)
+        surviving_positions: list[int] = list(range(len(session.prefix_tokens)))
+        cur_pos = len(session.prefix_tokens)
+        first_deleted_pos: int | None = None
+        evicted_tokens = 0
+
+        for entry in updated_prev_msgs:
+            n_tok = len(entry.tokens)
+            msg_start = cur_pos
+            msg_end = cur_pos + n_tok
+            cur_pos = msg_end
+
+            del_spans = kv_edits.get(entry.msg_idx)
+            if (
+                del_spans
+                and entry.role == "tool"
+                and entry.char_spans is not None
+                and msg_end <= horizon_limit
+            ):
+                new_toks: list[int] = []
+                new_spans: list[tuple[int, int] | None] = []
+                for k, (tid, cspan) in enumerate(
+                    zip(entry.tokens, entry.char_spans)
+                ):
+                    if _token_is_deleted(cspan, del_spans):
+                        if first_deleted_pos is None:
+                            first_deleted_pos = msg_start + k
+                        evicted_tokens += 1
+                    else:
+                        new_toks.append(tid)
+                        new_spans.append(cspan)
+                        surviving_positions.append(msg_start + k)
+                entry.tokens = new_toks
+                entry.char_spans = new_spans
+            else:
+                surviving_positions.extend(range(msg_start, msg_end))
+
+        # Keep all reconciled generated tokens [prefill_len .. l_reconciled) intact
+        if l_reconciled > cur_pos:
+            surviving_positions.extend(range(cur_pos, l_reconciled))
+
+        l_new = len(surviving_positions)
+        assert l_new == l_reconciled - evicted_tokens
+
+        # Build compacted prompt token sequence: S_compacted + tail_tokens
+        compacted_prefix: list[int] = list(session.prefix_tokens)
+        for e in updated_prev_msgs:
+            compacted_prefix.extend(e.tokens)
+        if l_reconciled > session.prefill_len:
+            compacted_prefix.extend(
+                session.generated_tokens[: l_reconciled - session.prefill_len]
+            )
+        assert len(compacted_prefix) == l_new
+
+        # Ensure at least 1 token to prefill (vLLM invariant)
+        if not tail_tokens:
+            if l_new == 0:
+                self.free_session(sid, block_pool)
+                return None
+            # Rewind 1 token into tail_tokens (only safe if no compaction)
+            if evicted_tokens == 0:
+                tail_tokens = [compacted_prefix[-1]]
+                compacted_prefix = compacted_prefix[:-1]
+                surviving_positions.pop()
+                l_new -= 1
+                l_reconciled -= 1
+            else:
+                self.free_session(sid, block_pool)
+                return None
+
+        new_prompt_tokens = compacted_prefix + tail_tokens
+        new_all_messages = updated_prev_msgs + new_messages_tail
+        disable_apc = session.has_evicted or (evicted_tokens > 0)
+
+        # Resolve source block tables (using prefill_ckpt_blocks for SWA/conv if rolled back)
+        src_blocks_by_group: list[list[KVCacheBlock]] = []
+        for gid, mgr in enumerate(managers):
+            if use_ckpt and isinstance(mgr, SlidingWindowManager):
+                assert session.prefill_ckpt_blocks is not None
+                src_blocks_by_group.append(session.prefill_ckpt_blocks[gid])
+            else:
+                src_blocks_by_group.append(session.blocks[gid])
+
+        old_session_pins = self._collect_non_null(session.blocks)
+        old_ckpt_pins = self._collect_non_null(session.prefill_ckpt_blocks)
+
+        # 3. Plan block tables, CoW, APC hash eviction, and GPU compact op
+        full_gid = self._find_full_attn_group_id(kv_cache_manager)
+        newly_allocated: list[KVCacheBlock] = []
+        reclaimed_blocks: list[KVCacheBlock] = []
+        blocks_to_unhash: set[int] = set()
+        group_ops: list[dict[str, Any]] = []
+        new_computed_groups: list[list[KVCacheBlock]] = []
+        reclaimed_g11 = 0
+
+        if evicted_tokens == 0:
+            # Zero-eviction fast path: no GPU compaction needed!
+            for gid, mgr in enumerate(managers):
+                bs = mgr.block_size
+                n_blks = cdiv(l_new, bs)
+                grp_src = src_blocks_by_group[gid]
+                new_computed_groups.append(list(grp_src[:n_blks]))
+            compact_op = None
+        else:
+            assert first_deleted_pos is not None
+            # Pre-check how many fresh blocks we need before allocating any
+            needed_fresh = 0
+            for gid, mgr in enumerate(managers):
+                bs = mgr.block_size
+                if isinstance(mgr, SlidingWindowManager):
+                    num_skipped = mgr.get_num_skipped_tokens(l_new)
+                    dst_start_blk = num_skipped // bs
+                    dst_end_blk = cdiv(l_new, bs)
+                    needed_fresh += max(0, dst_end_blk - dst_start_blk)
+                else:
+                    first_edit_blk = first_deleted_pos // bs
+                    dst_end_blk = cdiv(l_new, bs)
+                    grp_src = src_blocks_by_group[gid]
+                    for bi in range(first_edit_blk, dst_end_blk):
+                        b = grp_src[bi]
+                        if b.ref_cnt > 1:
+                            needed_fresh += 1
+
+            if block_pool.get_num_free_blocks() < needed_fresh:
+                return "DEFER"
+
+            # Build per-group compaction ops
+            for gid, mgr in enumerate(managers):
+                bs = mgr.block_size
+                grp_src = src_blocks_by_group[gid]
+
+                if isinstance(mgr, SlidingWindowManager):
+                    # Allocate fresh private blocks for the new SWA/conv window
+                    num_skipped = mgr.get_num_skipped_tokens(l_new)
+                    dst_start_blk = num_skipped // bs
+                    dst_end_blk = cdiv(l_new, bs)
+                    n_fresh = max(0, dst_end_blk - dst_start_blk)
+                    fresh = block_pool.get_new_blocks(n_fresh) if n_fresh > 0 else []
+                    newly_allocated.extend(fresh)
+
+                    dst_grp: list[KVCacheBlock] = [block_pool.null_block] * dst_start_blk
+                    dst_grp.extend(fresh)
+                    new_computed_groups.append(dst_grp)
+
+                    # Shift trailing W_keep = min(sliding_window - 1, l_new) slots
+                    w_keep = min(_get_sliding_window(mgr) - 1, l_new)
+                    src_b_ids: list[int] = []
+                    src_offs: list[int] = []
+                    dst_b_ids: list[int] = []
+                    dst_offs: list[int] = []
+                    for k in range(w_keep):
+                        sp = l_reconciled - w_keep + k
+                        dp = l_new - w_keep + k
+                        sb = grp_src[sp // bs]
+                        db = dst_grp[dp // bs]
+                        assert not sb.is_null and not db.is_null, (
+                            f"SWA/conv null block during shift: gid={gid}, "
+                            f"sp={sp}, dp={dp}, l_rec={l_reconciled}, l_new={l_new}"
+                        )
+                        src_b_ids.append(sb.block_id)
+                        src_offs.append(sp % bs)
+                        dst_b_ids.append(db.block_id)
+                        dst_offs.append(dp % bs)
+
+                    if src_b_ids:
+                        group_ops.append(
+                            {
+                                "group_id": gid,
+                                "block_size": bs,
+                                "cow_copies": [],
+                                "src_blocks": src_b_ids,
+                                "src_offsets": src_offs,
+                                "dst_blocks": dst_b_ids,
+                                "dst_offsets": dst_offs,
+                                "is_window_shift": True,
+                            }
+                        )
+                else:
+                    # FullAttention group (Group 11)
+                    first_edit_blk = first_deleted_pos // bs
+                    dst_end_blk = cdiv(l_new, bs)
+                    dst_grp = list(grp_src[:first_edit_blk])
+                    cow_copies: list[tuple[int, int]] = []
+
+                    for bi in range(first_edit_blk, dst_end_blk):
+                        b = grp_src[bi]
+                        if b.ref_cnt > 1:
+                            # Shared block: Copy-on-Write into a fresh block!
+                            new_b = block_pool.get_new_blocks(1)[0]
+                            newly_allocated.append(new_b)
+                            if bi == first_edit_blk and (first_deleted_pos % bs) != 0:
+                                cow_copies.append((b.block_id, new_b.block_id))
+                            dst_grp.append(new_b)
+                        else:
+                            # Sole owner: unhash from APC before in-place write
+                            if b.block_hash is not None:
+                                blocks_to_unhash.add(b.block_id)
+                            dst_grp.append(b)
+
+                    new_computed_groups.append(dst_grp)
+
+                    # Reclaimed tail blocks count (for telemetry)
+                    if gid == full_gid:
+                        old_live = sum(1 for b in grp_src if not b.is_null)
+                        new_live = sum(1 for b in dst_grp if not b.is_null)
+                        reclaimed_g11 = max(0, old_live - new_live)
+
+                    # Build surviving slot map from first_deleted_pos onward
+                    src_b_ids = []
+                    src_offs = []
+                    dst_b_ids = []
+                    dst_offs = []
+                    for dp in range(first_deleted_pos, l_new):
+                        sp = surviving_positions[dp]
+                        sb = grp_src[sp // bs]
+                        db = dst_grp[dp // bs]
+                        src_b_ids.append(sb.block_id)
+                        src_offs.append(sp % bs)
+                        dst_b_ids.append(db.block_id)
+                        dst_offs.append(dp % bs)
+
+                    if cow_copies or src_b_ids:
+                        group_ops.append(
+                            {
+                                "group_id": gid,
+                                "block_size": bs,
+                                "cow_copies": cow_copies,
+                                "src_blocks": src_b_ids,
+                                "src_offsets": src_offs,
+                                "dst_blocks": dst_b_ids,
+                                "dst_offsets": dst_offs,
+                                "is_window_shift": False,
+                            }
+                        )
+
+            compact_op = {"group_ops": group_ops} if group_ops else None
+
+            # Note on ref_cnt accounting:
+            # - `newly_allocated` blocks currently have ref_cnt == 1 (from get_new_blocks).
+            #   When `add_local_computed_blocks` runs, it calls `touch()`, making ref_cnt == 2.
+            #   So we ALSO add `newly_allocated` to `old_session_pins` so `commit()` decrements
+            #   that extra allocation ref back to 1 (owned solely by the request!).
+            # - `old_session_pins` (all old session blocks) and `old_ckpt_pins` are released in
+            #   `commit()`, EXCEPT blocks that are being read as sources in `compact_op` must
+            #   stay alive until the GPU step finishes!
+            #   Putting ALL `old_session_pins` + `old_ckpt_pins` into `reclaimed_blocks`
+            #   (freed via `_free_cow_retained_blocks(..., sched_step_seq + 1)`!) AND freeing
+            #   only `newly_allocated`'s extra ref in `commit()` guarantees:
+            #   1. Zero source blocks can ever be recycled before `execute_model` reads them!
+            #   2. Every kept block has ref_cnt == 1 (request's touch) after the step!
+            #   3. Every reclaimed block (tail Group-11 + old CoW + old SWA/conv) has ref_cnt == 0
+            #      and is returned to `BlockPool.free_block_queue` immediately!
+            reclaimed_blocks = old_session_pins + old_ckpt_pins
+            old_session_pins = list(newly_allocated)
+            old_ckpt_pins = []
+
+        # Mutate request prompt tokens to match compacted prefix + new tail
+        request.replace_prompt_tokens(new_prompt_tokens, disable_apc=disable_apc)
+
+        return PreparedSessionTurn(
+            session=session,
+            new_computed_blocks=KVCacheBlocks(tuple(new_computed_groups)),
+            num_new_computed_tokens=l_new,
+            compact_op=compact_op,
+            reclaimed_blocks=reclaimed_blocks,
+            newly_allocated_blocks=newly_allocated,
+            blocks_to_unhash=blocks_to_unhash,
+            old_session_pins=old_session_pins,
+            old_ckpt_pins=old_ckpt_pins,
+            new_prefix_tokens=list(session.prefix_tokens),
+            new_messages=new_all_messages,
+            new_prompt_tokens=new_prompt_tokens,
+            orig_prompt_tokens=orig_prompt,
+            evicted_tokens=evicted_tokens,
+            reclaimed_g11_blocks=reclaimed_g11,
+            prefilled_tokens=len(tail_tokens),
+            suffix_reprefilled_tokens=0,
+            disable_apc=disable_apc,
+        )
+
+
+@torch.inference_mode()
+def execute_kv_compact_ops(
+    kv_caches_by_layer: dict[str, torch.Tensor],
+    kv_cache_config: KVCacheConfig,
+    kv_compact_ops: list[dict[str, Any]],
+) -> None:
+    """Execute planned KV slot compactions & SWA/conv window shifts on GPU.
+
+    Runs inside `GPUModelRunner.add_requests()` AFTER `zero_block_ids` and
+    BEFORE `kv_cache_block_copies` and the model forward pass (outside CUDA
+    graphs). Every layer tensor in `kv_caches_by_layer` has 4D shape
+    `[num_blocks, num_kv_heads, block_size, C]`.
+    """
+    for op in kv_compact_ops:
+        for gop in op["group_ops"]:
+            group = kv_cache_config.kv_cache_groups[gop["group_id"]]
+            layers = [
+                kv_caches_by_layer[name]
+                for name in group.layer_names
+                if name in kv_caches_by_layer
+            ]
+            if not layers:
+                continue
+            device = layers[0].device
+
+            # 1. Whole-block CoW copies (if any)
+            cow_copies = gop["cow_copies"]
+            if cow_copies:
+                for src_b, dst_b in cow_copies:
+                    for kv in layers:
+                        kv[dst_b].copy_(kv[src_b])
+
+            # 2. Slot copies / window shifts
+            src_blocks = gop["src_blocks"]
+            if not src_blocks:
+                continue
+            src_b_t = torch.tensor(src_blocks, dtype=torch.int64, device=device)
+            src_o_t = torch.tensor(
+                gop["src_offsets"], dtype=torch.int64, device=device
+            )
+            dst_b_t = torch.tensor(
+                gop["dst_blocks"], dtype=torch.int64, device=device
+            )
+            dst_o_t = torch.tensor(
+                gop["dst_offsets"], dtype=torch.int64, device=device
+            )
+
+            if gop["is_window_shift"]:
+                for kv in layers:
+                    tmp = kv[src_b_t, :, src_o_t, :].clone()
+                    kv[dst_b_t, :, dst_o_t, :] = tmp
+            else:
+                n = src_b_t.numel()
+                for kv in layers:
+                    for s in range(0, n, COMPACT_CHUNK_SIZE):
+                        e = min(s + COMPACT_CHUNK_SIZE, n)
+                        tmp = kv[
+                            src_b_t[s:e], :, src_o_t[s:e], :
+                        ].clone()
+                        kv[dst_b_t[s:e], :, dst_o_t[s:e], :] = tmp

@@ -113,6 +113,15 @@ class Request:
         # prompt, reported to the decode instance in kv_transfer_params.
         self.mrope_position_delta: int | None = None
 
+        self.kv_session_id: str | None = None
+        self.kv_session_edits: dict[int, list[tuple[int, int]]] | None = None
+        self.kv_session_meta: dict[str, Any] | None = None
+        self._kv_session_ckpt_saved: bool = False
+        self._kv_session_ckpt_blocks: Any = None
+        self._kv_session_prefix_tokens: list[int] | None = None
+        self._kv_session_messages: Any = None
+        self._kv_session_has_evicted: bool = False
+
         if pooling_params is not None:
             # Pooling models.
             self.max_tokens = 1
@@ -133,8 +142,47 @@ class Request:
                 self.kv_cache_report_mode = sampling_params.extra_args.get(
                     "kv_cache_report_mode", "incremental"
                 )
+                raw_sid = sampling_params.extra_args.get("session_id")
+                self.kv_session_id: str | None = (
+                    str(raw_sid) if raw_sid is not None else None
+                )
+                raw_edits = sampling_params.extra_args.get("kv_edits")
+                parsed_edits: dict[int, list[tuple[int, int]]] | None = None
+                if isinstance(raw_edits, str) and raw_edits:
+                    import json
+
+                    try:
+                        obj = json.loads(raw_edits)
+                        if isinstance(obj, dict):
+                            parsed_edits = {
+                                int(k): [(int(a), int(b)) for a, b in v]
+                                for k, v in obj.items()
+                                if isinstance(v, list)
+                            }
+                    except Exception:
+                        parsed_edits = None
+                elif isinstance(raw_edits, dict):
+                    parsed_edits = {
+                        int(k): [(int(a), int(b)) for a, b in v]
+                        for k, v in raw_edits.items()
+                        if isinstance(v, list)
+                    }
+                self.kv_session_edits: dict[int, list[tuple[int, int]]] | None = (
+                    parsed_edits
+                )
+                self.kv_session_meta: dict[str, Any] | None = (
+                    sampling_params.extra_args.get("_kv_session_meta")
+                )
             else:
                 self.kv_cache_report_mode = "incremental"
+                self.kv_session_id = None
+                self.kv_session_edits = None
+                self.kv_session_meta = None
+            self._kv_session_ckpt_saved: bool = False
+            self._kv_session_ckpt_blocks: Any = None
+            self._kv_session_prefix_tokens: list[int] | None = None
+            self._kv_session_messages: Any = None
+            self._kv_session_has_evicted: bool = False
         else:
             raise ValueError("sampling_params and pooling_params can't both be unset")
 
@@ -422,6 +470,21 @@ class Request:
         if self.request_id != other.request_id:
             return self.request_id < other.request_id
         return id(self) < id(other)
+
+    def replace_prompt_tokens(
+        self, new_prompt_tokens: list[int], *, disable_apc: bool = False
+    ) -> None:
+        """Replace prompt tokens in-place (before scheduling) after KV session compaction."""
+        self.prompt_token_ids = TokenBuffer(new_prompt_tokens)
+        self.num_prompt_tokens = len(new_prompt_tokens)
+        self._all_token_ids = TokenBuffer(new_prompt_tokens)
+        self.all_token_ids = ConstantList(self._all_token_ids)
+        if disable_apc:
+            self.block_hashes = gc_untrack([])
+            self._block_hasher = None
+        else:
+            self.block_hashes = gc_untrack([])
+            self.update_block_hashes()
 
 
 class RequestStatus(enum.IntEnum):

@@ -1400,6 +1400,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             assert self.kv_block_zeroer is not None
             self.kv_block_zeroer.zero_block_ids(scheduler_output.new_block_ids_to_zero)
 
+        # Execute stateful KV-session slot compactions / window shifts after
+        # zeroing fresh blocks and before partial-hit CoW copies or forward.
+        if scheduler_output.kv_compact_ops:
+            from vllm.v1.core.kv_session import execute_kv_compact_ops
+
+            execute_kv_compact_ops(
+                self.kv_caches_by_layer,
+                self.kv_cache_config,
+                scheduler_output.kv_compact_ops,
+            )
+
         # Apply copy-on-write block copies for partial prefix-cache hits, after
         # zeroing new blocks and before the forward pass reads them.
         if scheduler_output.kv_cache_block_copies:

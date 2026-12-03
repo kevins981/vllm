@@ -3,6 +3,7 @@
 
 import asyncio
 import itertools
+import json
 import time
 from collections.abc import AsyncGenerator, AsyncIterator
 from collections.abc import Sequence as GenericSequence
@@ -381,6 +382,61 @@ class OpenAIServingChat(GenerateBaseServing):
                     max_tokens,
                     self.default_sampling_params,
                 )
+
+            # Stateful KV-session eviction metadata (only when vllm_xargs["session_id"] is set)
+            if (
+                not isinstance(sampling_params, BeamSearchParams)
+                and request.vllm_xargs
+                and request.vllm_xargs.get("session_id")
+                and hasattr(self.renderer, "render_inkling2_meta")
+            ):
+                kv_sid = str(request.vllm_xargs["session_id"])
+                if not hasattr(self, "_kv_session_seen_tools"):
+                    self._kv_session_seen_tools: dict[str, set[int]] = {}
+                seen_tools = self._kv_session_seen_tools.setdefault(kv_sid, set())
+                kv_edits_raw = request.vllm_xargs.get("kv_edits")
+                edited_idxs: set[int] = set()
+                if isinstance(kv_edits_raw, str) and kv_edits_raw:
+                    try:
+                        edited_idxs = {int(k) for k in json.loads(kv_edits_raw)}
+                    except Exception:
+                        edited_idxs = set()
+                need_offsets_for = {
+                    idx
+                    for idx, m in enumerate(request.messages)
+                    if m.get("role") == "tool"
+                    and idx not in seen_tools
+                    and idx not in edited_idxs
+                }
+                from vllm.renderers.params import ChatParams
+
+                eff_kwargs = dict(chat_template_kwargs)
+                if request.tools is not None:
+                    eff_kwargs["tools"] = [
+                        t.model_dump() if hasattr(t, "model_dump") else t
+                        for t in request.tools
+                    ]
+                meta_params = ChatParams(
+                    chat_template_kwargs=eff_kwargs,
+                    tool_choice=request.tool_choice,
+                    parallel_tool_calls=(
+                        True
+                        if request.parallel_tool_calls is None
+                        else bool(request.parallel_tool_calls)
+                    ),
+                )
+                meta_res = self.renderer.render_inkling2_meta(
+                    request.messages,
+                    meta_params,
+                    need_offsets_for=need_offsets_for,
+                )
+                if meta_res is not None:
+                    meta_ids, msg_meta = meta_res
+                    if len(meta_ids) == len(prompt_token_ids):
+                        seen_tools.update(need_offsets_for)
+                        extra = dict(sampling_params.extra_args or {})
+                        extra["_kv_session_meta"] = msg_meta
+                        sampling_params.extra_args = extra
 
             self._log_inputs(
                 sub_request_id,

@@ -1213,6 +1213,16 @@ class AsyncLLM(EngineClient):
             reset_running_requests, reset_connector
         )
 
+    async def kv_session_free(
+        self, session_id: str | None = None, free_all: bool = False
+    ) -> dict[str, Any]:
+        return await self.engine_core.kv_session_free_async(
+            session_id=session_id, free_all=free_all
+        )
+
+    async def kv_session_stats(self) -> dict[str, Any]:
+        return await self.engine_core.kv_session_stats_async()
+
     async def reset_encoder_cache(self) -> None:
         await self.engine_core.reset_encoder_cache_async()
 

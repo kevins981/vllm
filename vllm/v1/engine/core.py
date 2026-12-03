@@ -936,6 +936,16 @@ class EngineCore:
             reset_running_requests, reset_connector
         )
 
+    def kv_session_free(
+        self, session_id: str | None = None, free_all: bool = False
+    ) -> dict[str, Any]:
+        return self.scheduler.kv_session_free(
+            session_id=session_id, free_all=free_all
+        )
+
+    def kv_session_stats(self) -> dict[str, Any]:
+        return self.scheduler.kv_session_stats()
+
     def reset_encoder_cache(self) -> None:
         """Reset the encoder cache to invalidate all cached encoder outputs.
 

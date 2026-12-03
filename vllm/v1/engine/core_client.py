@@ -1425,6 +1425,16 @@ class AsyncMPClient(MPClient):
             )
         )
 
+    async def kv_session_free_async(
+        self, session_id: str | None = None, free_all: bool = False
+    ) -> dict[str, Any]:
+        return await self.call_utility_async(
+            "kv_session_free", session_id, free_all
+        )
+
+    async def kv_session_stats_async(self) -> dict[str, Any]:
+        return await self.call_utility_async("kv_session_stats")
+
     async def reset_encoder_cache_async(self) -> None:
         await self.call_utility_async("reset_encoder_cache")
 

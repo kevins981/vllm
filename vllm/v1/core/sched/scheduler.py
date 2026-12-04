@@ -911,6 +911,19 @@ class Scheduler(SchedulerInterface):
                         break
 
                     if (
+                        self.scheduler_config.enable_chunked_prefill
+                        and not request.has_encoder_inputs
+                        and not self.need_mamba_block_aligned_split
+                        and not request.spec_token_ids
+                        and num_new_tokens > 128
+                    ):
+                        # Halve running prefill chunk size under KV pressure to
+                        # shrink transient conv/SWA prefill allocation before
+                        # preempting running requests.
+                        num_new_tokens = max(128, num_new_tokens // 2)
+                        continue
+
+                    if (
                         self.connector is not None
                         and self.connector.has_pending_block_frees()
                     ):
@@ -1555,13 +1568,13 @@ class Scheduler(SchedulerInterface):
                         and self.scheduler_config.enable_chunked_prefill
                         and not request.has_encoder_inputs
                         and not self.need_mamba_block_aligned_split
-                        and num_tokens_past_hit > 256
-                        and num_new_tokens > 256
+                        and num_tokens_past_hit > 128
+                        and num_new_tokens > 128
                     ):
                         # Halve prefill chunk size under KV pressure to shrink
                         # transient conv/SWA prefill allocation before evicting
                         # pinned sessions.
-                        num_new_tokens = max(256, num_new_tokens // 2)
+                        num_new_tokens = max(128, num_new_tokens // 2)
                         num_tokens_past_hit = max(
                             num_new_tokens - num_replay_tokens, 0
                         )

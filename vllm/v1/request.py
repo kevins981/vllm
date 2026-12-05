@@ -116,6 +116,10 @@ class Request:
         self.kv_session_id: str | None = None
         self.kv_session_edits: dict[int, list[tuple[int, int]]] | None = None
         self.kv_session_meta: dict[str, Any] | None = None
+        self.kv_fork_from_session_id: str | None = None
+        self._kv_fork_suffix_tokens: list[int] | None = None
+        self._kv_fork_stitched: bool = False
+        self._kv_fork_cached_len: int = 0
         self._kv_session_ckpt_saved: bool = False
         self._kv_session_ckpt_blocks: Any = None
         self._kv_session_prefix_tokens: list[int] | None = None
@@ -173,11 +177,23 @@ class Request:
                 self.kv_session_meta: dict[str, Any] | None = (
                     sampling_params.extra_args.get("_kv_session_meta")
                 )
+                raw_fork_sid = sampling_params.extra_args.get("fork_from_session_id")
+                self.kv_fork_from_session_id = (
+                    str(raw_fork_sid)
+                    if raw_fork_sid is not None and str(raw_fork_sid)
+                    else None
+                )
+                if self.kv_fork_from_session_id is not None:
+                    # Read-only fork requests MUST NEVER touch main-session hooks.
+                    self.kv_session_id = None
+                    self.kv_session_edits = None
+                    self.kv_session_meta = None
             else:
                 self.kv_cache_report_mode = "incremental"
                 self.kv_session_id = None
                 self.kv_session_edits = None
                 self.kv_session_meta = None
+                self.kv_fork_from_session_id = None
             self._kv_session_ckpt_saved: bool = False
             self._kv_session_ckpt_blocks: Any = None
             self._kv_session_prefix_tokens: list[int] | None = None

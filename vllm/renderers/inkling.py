@@ -34,6 +34,7 @@ from .inkling_encoding import (
     SPECIAL_TOKEN_SPELLINGS,
     render_inkling2_messages,
     render_inkling2_messages_with_meta,
+    render_inkling2_suffix_messages,
     render_inkling_messages,
 )
 from .inputs import DictPrompt
@@ -151,6 +152,21 @@ class InklingRenderer(BaseRenderer[HfTokenizer]):
             # library, replace these calls (and the _HfBackedTmlTokenizer
             # adapter above) with the library's renderer.
             if self._is_inkling2:
+                if kwargs.get("_kv_fork_suffix_only"):
+                    raw_fork_effort = kwargs.get("_kv_fork_reasoning_effort")
+                    fork_effort = (
+                        _resolve_inkling2_reasoning_effort(raw_fork_effort)
+                        if raw_fork_effort is not None
+                        else None
+                    )
+                    return render_inkling2_suffix_messages(
+                        messages,
+                        self._inkling_tokenizer,
+                        reasoning_effort=fork_effort,
+                        continue_final_message=bool(
+                            kwargs.get("continue_final_message")
+                        ),
+                    )
                 return render_inkling2_messages(
                     messages,
                     self._inkling_tokenizer,

@@ -833,6 +833,17 @@ class OnlineRenderer:
                 ),
             ),
         )
+        vllm_xargs = getattr(request, "vllm_xargs", None)
+        if isinstance(vllm_xargs, dict) and vllm_xargs.get("fork_from_session_id"):
+            fork_kwargs: dict[str, Any] = {"_kv_fork_suffix_only": True}
+            if vllm_xargs.get("fork_reasoning_effort") is not None:
+                fork_kwargs["_kv_fork_reasoning_effort"] = vllm_xargs[
+                    "fork_reasoning_effort"
+                ]
+            default_template_kwargs = merge_kwargs(
+                default_template_kwargs,
+                fork_kwargs,
+            )
 
         if tok_params is None:
             tok_params = request.build_tok_params(self.model_config)

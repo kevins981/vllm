@@ -72,12 +72,15 @@ class SessionState:
     prefill_len: int
     # Computed generated tokens G_{t-1}[:L_cached - P_{t-1}]
     generated_tokens: list[int]
+    # Uncomputed trailing generated tokens G_{t-1}[L_cached - P_{t-1}:]
+    # (typically the final EOS / <|content_model_end_sampling|> token)
+    trailing_generated_tokens: list[int] = field(default_factory=list)
     # Optional SWA/conv fallback checkpoint at P_{t-1} (groups 0..N-1)
-    prefill_ckpt_blocks: list[list[KVCacheBlock]] | None
+    prefill_ckpt_blocks: list[list[KVCacheBlock]] | None = None
     # Leading tokens before messages[0] (e.g., tool_declare)
-    prefix_tokens: list[int]
+    prefix_tokens: list[int] = field(default_factory=list)
     # Per-message entries covering [len(prefix_tokens) .. P_{t-1})
-    messages: list[SessionMessageEntry]
+    messages: list[SessionMessageEntry] = field(default_factory=list)
     # True once any span has been physically evicted in this session
     has_evicted: bool = False
     # Cumulative telemetry
@@ -241,6 +244,45 @@ class PreparedSessionTurn:
         return self.compact_op, self.reclaimed_blocks
 
 
+@dataclass
+class PreparedForkTurn:
+    """Staged read-only KV fork awaiting `allocate_slots` success or rollback."""
+
+    store: "SessionKVStore"
+    new_computed_blocks: KVCacheBlocks
+    num_new_computed_tokens: int
+    prefill_tokens: int
+    orig_prompt_tokens: list[int] | None
+    orig_max_tokens: int | None
+    orig_sp_max_tokens: int | None
+    already_stitched: bool
+    disable_apc: bool = True
+
+    def abort(self, block_pool: BlockPool, request: Request) -> None:
+        # Read-only fork allocates zero blocks during prepare_fork_request.
+        if not self.already_stitched and self.orig_prompt_tokens is not None:
+            request.replace_prompt_tokens(self.orig_prompt_tokens, disable_apc=False)
+            if self.orig_max_tokens is not None:
+                request.max_tokens = self.orig_max_tokens
+            if (
+                self.orig_sp_max_tokens is not None
+                and request.sampling_params is not None
+            ):
+                request.sampling_params.max_tokens = self.orig_sp_max_tokens
+
+    def commit(
+        self, block_pool: BlockPool, request: Request
+    ) -> tuple[dict[str, Any] | None, list[KVCacheBlock]]:
+        # Never mutate the source SessionState.
+        if not self.already_stitched:
+            request._kv_fork_stitched = True
+            request._kv_fork_cached_len = self.num_new_computed_tokens
+            self.store.total_forks += 1
+            self.store.total_fork_cached_tokens += self.num_new_computed_tokens
+            self.store.total_fork_prefill_tokens += self.prefill_tokens
+        return None, []
+
+
 class SessionKVStore:
     """Manages pinned KV sessions and plans zero-recompute slot compaction."""
 
@@ -250,6 +292,12 @@ class SessionKVStore:
         self._prior_telemetry: dict[str, dict[str, Any]] = {}
         self.idle_ttl_s = idle_ttl_s
         self._last_sweep_ts = time.monotonic()
+        # Read-only KV fork telemetry
+        self.total_forks: int = 0
+        self.total_fork_cached_tokens: int = 0
+        self.total_fork_prefill_tokens: int = 0
+        self.total_fork_fallbacks: int = 0
+        self.total_fork_defers: int = 0
 
     def _find_full_attn_group_id(
         self, kv_cache_manager: KVCacheManager
@@ -332,6 +380,11 @@ class SessionKVStore:
             "num_free_blocks": free_blocks,
             "num_used_blocks": total_blocks - free_blocks,
             "usage_pct": round(block_pool.get_usage() * 100.0, 4),
+            "total_forks": self.total_forks,
+            "total_fork_cached_tokens": self.total_fork_cached_tokens,
+            "total_fork_prefill_tokens": self.total_fork_prefill_tokens,
+            "total_fork_fallbacks": self.total_fork_fallbacks,
+            "total_fork_defers": self.total_fork_defers,
             "active_sessions": {
                 sid: st.to_telemetry_dict()
                 for sid, st in self.sessions.items()
@@ -455,6 +508,7 @@ class SessionKVStore:
         # Computed generated tokens (excluding the final uncomputed stop token)
         n_gen_computed = max(0, l_cached - request.num_prompt_tokens)
         gen_tokens = list(request.output_token_ids[:n_gen_computed])
+        trailing_gen_tokens = list(request.output_token_ids[n_gen_computed:])
 
         # Prefix & message entries
         if request._kv_session_messages is not None:
@@ -481,6 +535,7 @@ class SessionKVStore:
             prev.num_cached_tokens = l_cached
             prev.prefill_len = request.num_prompt_tokens
             prev.generated_tokens = gen_tokens
+            prev.trailing_generated_tokens = trailing_gen_tokens
             prev.prefill_ckpt_blocks = request._kv_session_ckpt_blocks
             prev.prefix_tokens = prefix_tokens
             prev.messages = msg_entries
@@ -498,6 +553,7 @@ class SessionKVStore:
                     num_cached_tokens=l_cached,
                     prefill_len=request.num_prompt_tokens,
                     generated_tokens=gen_tokens,
+                    trailing_generated_tokens=trailing_gen_tokens,
                     prefill_ckpt_blocks=request._kv_session_ckpt_blocks,
                     prefix_tokens=prefix_tokens,
                     messages=msg_entries,
@@ -520,6 +576,7 @@ class SessionKVStore:
                     num_cached_tokens=l_cached,
                     prefill_len=request.num_prompt_tokens,
                     generated_tokens=gen_tokens,
+                    trailing_generated_tokens=trailing_gen_tokens,
                     prefill_ckpt_blocks=request._kv_session_ckpt_blocks,
                     prefix_tokens=prefix_tokens,
                     messages=msg_entries,
@@ -904,6 +961,188 @@ class SessionKVStore:
             prefilled_tokens=len(tail_tokens),
             suffix_reprefilled_tokens=0,
             disable_apc=disable_apc,
+        )
+
+    @staticmethod
+    def _build_session_live_tokens(session: SessionState) -> list[int]:
+        s_live: list[int] = list(session.prefix_tokens)
+        for m in session.messages:
+            s_live.extend(m.tokens)
+        s_live.extend(session.generated_tokens)
+        return s_live
+
+    @staticmethod
+    def _slice_readonly_fork_blocks(
+        session: SessionState,
+        kv_cache_manager: KVCacheManager,
+        l_cached: int,
+    ) -> list[list[KVCacheBlock]] | None:
+        managers = kv_cache_manager.coordinator.single_type_managers
+        if len(session.blocks) != len(managers):
+            return None
+        new_computed_groups: list[list[KVCacheBlock]] = []
+        for gid, mgr in enumerate(managers):
+            bs = mgr.block_size
+            n_blks = cdiv(l_cached, bs)
+            grp_src = session.blocks[gid]
+            if len(grp_src) < n_blks:
+                return None
+            sliced = list(grp_src[:n_blks])
+            num_skipped = mgr.get_num_skipped_tokens(l_cached) // bs
+            if any(b.is_null for b in sliced[num_skipped:]):
+                return None
+            new_computed_groups.append(sliced)
+        return new_computed_groups
+
+    def prepare_fork_request(
+        self,
+        request: Request,
+        kv_cache_manager: KVCacheManager,
+        *,
+        max_model_len: int,
+        is_session_active: bool,
+    ) -> PreparedForkTurn | str | None:
+        """Prepare a read-only KV fork branching off an active session.
+
+        NEVER mutates the source `SessionState`, NEVER pollutes global APC
+        (`disable_apc=True`), and is idempotent across OOM aborts and
+        preemptions.
+
+        Returns:
+          - `"DEFER"`: target session's main turn is currently in-flight.
+          - `None`: target session unavailable or cannot fit -> graceful fallback.
+          - `PreparedForkTurn`: ready to pass to `allocate_slots`.
+        """
+        fork_sid = request.kv_fork_from_session_id
+        if not fork_sid or request.prompt_token_ids is None:
+            return None
+
+        session = self.sessions.get(fork_sid)
+
+        # Case B: resumed after preemption — prompt_token_ids is already stitched
+        # and _all_token_ids may include already-generated output tokens.
+        if request._kv_fork_stitched:
+            if session is None or not session.blocks:
+                return None
+            l_cached = session.num_cached_tokens
+            if l_cached <= 0 or l_cached != request._kv_fork_cached_len:
+                return None
+            s_live = self._build_session_live_tokens(session)
+            if len(s_live) != l_cached:
+                return None
+            if list(request.prompt_token_ids[:l_cached]) != s_live:
+                return None
+            new_computed_groups = self._slice_readonly_fork_blocks(
+                session, kv_cache_manager, l_cached
+            )
+            if new_computed_groups is None:
+                return None
+            return PreparedForkTurn(
+                store=self,
+                new_computed_blocks=KVCacheBlocks(tuple(new_computed_groups)),
+                num_new_computed_tokens=l_cached,
+                prefill_tokens=0,
+                orig_prompt_tokens=None,
+                orig_max_tokens=None,
+                orig_sp_max_tokens=None,
+                already_stitched=True,
+                disable_apc=True,
+            )
+
+        # Case A: first-time admission of a fork request.
+        if session is None:
+            if is_session_active:
+                self.total_fork_defers += 1
+                return "DEFER"
+            self.total_fork_fallbacks += 1
+            return None
+
+        if not session.blocks:
+            if is_session_active:
+                self.total_fork_defers += 1
+                return "DEFER"
+            self.total_fork_fallbacks += 1
+            return None
+
+        # Stash original suffix tokens once so retries/preemptions never double-prepend.
+        if request._kv_fork_suffix_tokens is None:
+            request._kv_fork_suffix_tokens = list(request.prompt_token_ids)
+        suffix_tokens = list(request._kv_fork_suffix_tokens)
+
+        l_cached = session.num_cached_tokens
+        s_live = self._build_session_live_tokens(session)
+        if l_cached <= 0 or len(s_live) != l_cached:
+            logger.warning(
+                "KV fork fallback for session %s: len(S_live)=%d != l_cached=%d",
+                fork_sid,
+                len(s_live),
+                l_cached,
+            )
+            self.total_fork_fallbacks += 1
+            return None
+
+        fork_tail = list(session.trailing_generated_tokens) + suffix_tokens
+        if not fork_tail:
+            logger.warning(
+                "KV fork fallback for session %s: empty fork_tail", fork_sid
+            )
+            self.total_fork_fallbacks += 1
+            return None
+
+        full_len = l_cached + len(fork_tail)
+        if full_len >= max_model_len - 16:
+            logger.warning(
+                "KV fork fallback for session %s: full_len=%d >= max_model_len-16 (%d)",
+                fork_sid,
+                full_len,
+                max_model_len - 16,
+            )
+            self.total_fork_fallbacks += 1
+            return None
+
+        new_computed_groups = self._slice_readonly_fork_blocks(
+            session, kv_cache_manager, l_cached
+        )
+        if new_computed_groups is None:
+            logger.warning(
+                "KV fork fallback for session %s: incomplete or null blocks in live window",
+                fork_sid,
+            )
+            self.total_fork_fallbacks += 1
+            return None
+
+        orig_prompt = list(request.prompt_token_ids)
+        orig_max_tokens = request.max_tokens
+        orig_sp_max_tokens = (
+            request.sampling_params.max_tokens
+            if request.sampling_params is not None
+            else None
+        )
+
+        full_fork_prompt = s_live + fork_tail
+        clamped_max = max(1, min(request.max_tokens, max_model_len - full_len))
+        request.max_tokens = clamped_max
+        if (
+            request.sampling_params is not None
+            and request.sampling_params.max_tokens is not None
+        ):
+            request.sampling_params.max_tokens = min(
+                request.sampling_params.max_tokens, clamped_max
+            )
+
+        # disable_apc=True is MANDATORY so forked blocks never pollute global APC.
+        request.replace_prompt_tokens(full_fork_prompt, disable_apc=True)
+
+        return PreparedForkTurn(
+            store=self,
+            new_computed_blocks=KVCacheBlocks(tuple(new_computed_groups)),
+            num_new_computed_tokens=l_cached,
+            prefill_tokens=len(fork_tail),
+            orig_prompt_tokens=orig_prompt,
+            orig_max_tokens=orig_max_tokens,
+            orig_sp_max_tokens=orig_sp_max_tokens,
+            already_stitched=False,
+            disable_apc=True,
         )
 
 

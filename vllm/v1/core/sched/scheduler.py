@@ -1179,6 +1179,39 @@ class Scheduler(SchedulerInterface):
                             num_new_local_computed_tokens = prep.num_new_computed_tokens
                             request.shared_prefix_boundary = 0
                             hit_diverged = False
+                    elif request.kv_fork_from_session_id is not None:
+                        fork_sid = request.kv_fork_from_session_id
+                        is_session_active = (
+                            any(
+                                r.kv_session_id == fork_sid and not r.is_finished()
+                                for r in self.requests.values()
+                            )
+                            or any(
+                                r.kv_session_id == fork_sid
+                                for r in scheduled_running_reqs
+                            )
+                            or any(
+                                r.kv_session_id == fork_sid
+                                for r in scheduled_new_reqs
+                            )
+                        )
+                        prep = self.kv_session_store.prepare_fork_request(
+                            request,
+                            self.kv_cache_manager,
+                            max_model_len=self.max_model_len,
+                            is_session_active=is_session_active,
+                        )
+                        if prep == "DEFER":
+                            skip_request(request_queue)
+                            continue
+                        if prep is not None:
+                            prepared_session_turn = prep
+                            uncommitted_session_turn = (prep, request)
+                            did_prefix_cache_lookup = True
+                            new_computed_blocks = prep.new_computed_blocks
+                            num_new_local_computed_tokens = prep.num_new_computed_tokens
+                            request.shared_prefix_boundary = 0
+                            hit_diverged = False
 
                     if prepared_session_turn is None:
                         if request.resumable and self.num_hash_lookahead_tokens:
@@ -1602,7 +1635,10 @@ class Scheduler(SchedulerInterface):
                         and not scheduled_new_reqs
                         and self.kv_session_store.evict_oldest_idle_session(
                             self.kv_cache_manager.block_pool,
-                            exclude_sid=request.kv_session_id,
+                            exclude_sid=(
+                                request.kv_session_id
+                                or request.kv_fork_from_session_id
+                            ),
                         )
                     ):
                         continue

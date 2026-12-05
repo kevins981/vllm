@@ -533,6 +533,71 @@ def render_inkling2_messages(
     return input_ids
 
 
+def render_inkling2_suffix_messages(
+    messages: Sequence[Mapping[str, Any]],
+    tokenizer: InklingTextTokenizer,
+    *,
+    reasoning_effort: float | None = None,
+    continue_final_message: bool = False,
+) -> list[int]:
+    """Render Inkling2 continuation messages for a read-only KV fork.
+
+    Emits NO `<|tool_declare|>` and NO re-emitted system/tool-choice header.
+    Emits a `Thinking effort level:` system block ONLY if `reasoning_effort`
+    is explicitly provided (not None); otherwise produces token IDs identical
+    to the continuation slice of `render_inkling2_messages_with_meta`.
+    """
+    messages = list(messages)
+    assistant_prefix = None
+    if continue_final_message and messages:
+        assistant_prefix = continuation_prefix(messages[-1])
+        if assistant_prefix is not None:
+            messages.pop()
+
+    input_ids: list[int] = []
+    effort_text: str | None = (
+        _inkling2_effort_text(reasoning_effort)
+        if reasoning_effort is not None
+        else None
+    )
+    tool_call_id_to_name: dict[str, str] = {}
+    for message in messages:
+        role = _expect_role(message)
+        if effort_text is not None and role not in {"system", "developer"}:
+            _append_message(input_ids, tokenizer, "system", "text", effort_text)
+            effort_text = None
+
+        author_name = None
+        if role == "tool":
+            name = message.get("name")
+            author_name = (
+                str(name)
+                if name
+                else tool_call_id_to_name.get(str(message.get("tool_call_id") or ""))
+            )
+        blocks = _inkling2_blocks(message, role, tool_call_id_to_name)
+        for kind, text, block_author in blocks:
+            _append_message(
+                input_ids,
+                tokenizer,
+                role,
+                kind,
+                text,
+                author_name=block_author or author_name,
+            )
+        if role == "assistant" and blocks:
+            input_ids.append(tokenizer.encode_special(CONTENT_MODEL_END_SAMPLING))
+
+    if effort_text is not None:
+        _append_message(input_ids, tokenizer, "system", "text", effort_text)
+
+    if assistant_prefix is not None:
+        input_ids.append(tokenizer.encode_special(MESSAGE_MODEL))
+        input_ids.append(tokenizer.encode_special(CONTENT_TEXT))
+        input_ids.extend(tokenizer.encode_text(assistant_prefix))
+    return input_ids
+
+
 def render_inkling2_messages_with_meta(
     messages: Sequence[Mapping[str, Any]],
     tokenizer: InklingTextTokenizer,

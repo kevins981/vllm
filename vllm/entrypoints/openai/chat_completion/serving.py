@@ -383,9 +383,27 @@ class OpenAIServingChat(GenerateBaseServing):
                     self.default_sampling_params,
                 )
 
+            # Read-only KV fork: enforce no session_id mutation and skip
+            # main-session metadata/offset tracking.
+            is_kv_fork = bool(
+                request.vllm_xargs and request.vllm_xargs.get("fork_from_session_id")
+            )
+            if (
+                is_kv_fork
+                and not isinstance(sampling_params, BeamSearchParams)
+                and sampling_params.extra_args
+                and "session_id" in sampling_params.extra_args
+            ):
+                extra = dict(sampling_params.extra_args)
+                extra.pop("session_id", None)
+                extra.pop("kv_edits", None)
+                extra.pop("_kv_session_meta", None)
+                sampling_params.extra_args = extra
+
             # Stateful KV-session eviction metadata (only when vllm_xargs["session_id"] is set)
             if (
-                not isinstance(sampling_params, BeamSearchParams)
+                not is_kv_fork
+                and not isinstance(sampling_params, BeamSearchParams)
                 and request.vllm_xargs
                 and request.vllm_xargs.get("session_id")
                 and hasattr(self.renderer, "render_inkling2_meta")

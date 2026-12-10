@@ -1152,6 +1152,13 @@ class HfRenderer(BaseRenderer[HfTokenizer]):
                 mm_data = None
 
         chat_template_kwargs = params.get_apply_chat_template_kwargs()
+        is_kv_fork_suffix = bool(chat_template_kwargs.pop("_kv_fork_suffix_only", False))
+        chat_template_kwargs.pop("_kv_fork_reasoning_effort", None)
+        if is_kv_fork_suffix:
+            prompt_raw = self._render_kv_fork_suffix(
+                conversation, chat_template_kwargs
+            )
+            return conversation, parse_dec_only_prompt(prompt_raw)
         if prompt_embeds_tensors:
             visibility_check_kwargs = chat_template_kwargs.copy()
             visibility_check_kwargs["tokenize"] = False
@@ -1266,6 +1273,13 @@ class HfRenderer(BaseRenderer[HfTokenizer]):
                 mm_data = None
 
         chat_template_kwargs = params.get_apply_chat_template_kwargs()
+        is_kv_fork_suffix = bool(chat_template_kwargs.pop("_kv_fork_suffix_only", False))
+        chat_template_kwargs.pop("_kv_fork_reasoning_effort", None)
+        if is_kv_fork_suffix:
+            prompt_raw = self._render_kv_fork_suffix(
+                conversation, chat_template_kwargs
+            )
+            return conversation, parse_dec_only_prompt(prompt_raw)
         if prompt_embeds_tensors:
             visibility_check_kwargs = chat_template_kwargs.copy()
             visibility_check_kwargs["tokenize"] = False
@@ -1346,6 +1360,327 @@ class HfRenderer(BaseRenderer[HfTokenizer]):
             prompt["multi_modal_uuids"] = mm_uuids
 
         return conversation, prompt
+
+    def _render_kv_fork_suffix(
+        self,
+        conversation: list[ConversationMessage],
+        chat_template_kwargs: dict[str, Any],
+    ) -> list[int]:
+        """Render continuation-only token IDs for a read-only KV fork.
+
+        Prepends a minimal dummy `[user, assistant]` pair so the chat template
+        emits NO system/tool header and NO leading `<bos>`, slices right after
+        the dummy assistant's turn-end sentinel (preserving any inter-turn
+        newline before the forked `user` message), and encodes with
+        `add_special_tokens=False`.
+        """
+        model_config = self.model_config
+        tokenizer = self.get_tokenizer()
+        dummy: list[ConversationMessage] = [
+            {"role": "user", "content": "_"},
+            {"role": "assistant", "content": "_"},
+        ]
+        clean_kw = {
+            k: v
+            for k, v in chat_template_kwargs.items()
+            if k
+            not in (
+                "tools",
+                "tokenize",
+                "add_generation_prompt",
+                "continue_final_message",
+            )
+        }
+        d_txt = safe_apply_chat_template(
+            model_config,
+            tokenizer,
+            dummy,
+            tokenize=False,
+            add_generation_prompt=False,
+            continue_final_message=False,
+            **clean_kw,
+        )
+        c_txt = safe_apply_chat_template(
+            model_config,
+            tokenizer,
+            dummy + list(conversation),
+            tokenize=False,
+            add_generation_prompt=chat_template_kwargs.get(
+                "add_generation_prompt", True
+            ),
+            continue_final_message=chat_template_kwargs.get(
+                "continue_final_message", False
+            ),
+            **clean_kw,
+        )
+        assert isinstance(d_txt, str) and isinstance(c_txt, str)
+        d_trimmed = d_txt.rstrip("\r\n")
+        if c_txt.startswith(d_trimmed):
+            cut = len(d_trimmed)
+        else:
+            # Safe LCP fallback if template alters dummy trailing formatting
+            n = min(len(d_trimmed), len(c_txt))
+            cut = 0
+            while cut < n and d_trimmed[cut] == c_txt[cut]:
+                cut += 1
+        suffix_txt = c_txt[cut:]
+        return list(tokenizer.encode(suffix_txt, add_special_tokens=False))
+
+    def render_hf_chat_meta(
+        self,
+        messages: list[ChatCompletionMessageParam],
+        params: ChatParams,
+        *,
+        prompt_token_ids: list[int] | None = None,
+        need_offsets_for: set[int] | None = None,
+        prev_cache: dict[str, Any] | None = None,
+    ) -> tuple[list[int], dict[str, Any], dict[str, Any]] | None:
+        """Render generic HF chat messages with per-message token boundaries
+        and birth-time character offset mappings for `role == 'tool'` messages.
+
+        Uses incremental prefix caching (`prev_cache`) so steady-state agent
+        turns only re-render the 1-2 newly appended messages in O(1) calls.
+        """
+        if not messages:
+            return None
+        model_config = self.model_config
+        tokenizer = self.get_tokenizer()
+        raw_hf = getattr(tokenizer, "tokenizer", tokenizer)
+
+        conversation, _, _ = parse_chat_messages(
+            messages,
+            model_config,
+            content_format=self._resolve_content_format(params),
+            media_io_kwargs=params.media_io_kwargs,
+            mm_processor_kwargs=params.mm_processor_kwargs,
+        )
+        ct_kwargs = dict(params.get_apply_chat_template_kwargs())
+        ct_kwargs.pop("_kv_fork_suffix_only", None)
+        ct_kwargs.pop("_kv_fork_reasoning_effort", None)
+        ct_kwargs["tokenize"] = False
+
+        full_txt = safe_apply_chat_template(
+            model_config,
+            tokenizer,
+            conversation,
+            **ct_kwargs,
+        )
+        if not isinstance(full_txt, str):
+            return None
+
+        if prompt_token_ids is not None:
+            full_ids = list(prompt_token_ids)
+        else:
+            full_ids = list(tokenizer.encode(full_txt, add_special_tokens=False))
+
+        n_msgs = len(conversation)
+        roles = [str(m.get("role", "")) for m in conversation]
+
+        # Check incremental cache hit: reuse all previously computed boundaries
+        reuse_n = 0
+        char_ends: list[int] = []
+        tok_ends: list[int] = []
+        if (
+            prev_cache is not None
+            and isinstance(prev_cache.get("full_txt"), str)
+            and prev_cache.get("roles")
+            and len(prev_cache["roles"]) <= n_msgs
+            and roles[: len(prev_cache["roles"])] == prev_cache["roles"]
+            and full_txt.startswith(prev_cache["full_txt"])
+            and len(prev_cache["tok_ends"]) == len(prev_cache["roles"])
+            and prev_cache["tok_ends"][-1] <= len(full_ids)
+        ):
+            prev_tok_end = prev_cache["tok_ends"][-1]
+            # Verify the cached prefix token count still lines up cleanly
+            prev_tail_ids = prev_cache.get("tail_ids") or []
+            if (
+                not prev_tail_ids
+                or full_ids[max(0, prev_tok_end - len(prev_tail_ids)) : prev_tok_end]
+                == prev_tail_ids
+            ):
+                reuse_n = len(prev_cache["roles"])
+                char_ends = list(prev_cache["char_ends"])
+                tok_ends = list(prev_cache["tok_ends"])
+
+        # Compute char boundaries for new messages [reuse_n .. n_msgs - 1]
+        for k in range(reuse_n, n_msgs):
+            if k == n_msgs - 1:
+                char_ends.append(len(full_txt))
+                continue
+            role_k = roles[k]
+            next_role = roles[k + 1]
+            agp = role_k in ("user", "tool") and next_role == "assistant"
+            sub_kw = dict(ct_kwargs)
+            sub_kw["add_generation_prompt"] = agp
+            sub_kw["continue_final_message"] = False
+            sub_txt = safe_apply_chat_template(
+                model_config,
+                tokenizer,
+                conversation[: k + 1],
+                **sub_kw,
+            )
+            if not isinstance(sub_txt, str):
+                return None
+            if full_txt.startswith(sub_txt):
+                c_end = len(sub_txt)
+            else:
+                # LCP fallback for templates with trailing separator differences
+                lim = min(len(sub_txt), len(full_txt))
+                c_end = 0
+                while c_end < lim and sub_txt[c_end] == full_txt[c_end]:
+                    c_end += 1
+            prev_c = char_ends[-1] if char_ends else 0
+            if c_end < prev_c:
+                c_end = prev_c
+            char_ends.append(c_end)
+
+        # Map char slices -> token slices + optional tool char_spans
+        msgs_meta: list[dict[str, Any]] = []
+        for k in range(reuse_n):
+            t_s = 0 if k == 0 else tok_ends[k - 1]
+            t_e = tok_ends[k]
+            msgs_meta.append(
+                {
+                    "msg_idx": k,
+                    "role": roles[k],
+                    "start": t_s,
+                    "end": t_e,
+                    "char_spans": None,
+                }
+            )
+
+        need_full_offset_fallback = False
+        cur_tok = tok_ends[-1] if tok_ends else 0
+        new_metas: list[dict[str, Any]] = []
+        for k in range(reuse_n, n_msgs):
+            c_s = 0 if k == 0 else char_ends[k - 1]
+            c_e = char_ends[k]
+            msg_txt = full_txt[c_s:c_e]
+            raw_content = messages[k].get("content") if k < len(messages) else None
+            want_offsets = (
+                roles[k] == "tool"
+                and need_offsets_for is not None
+                and k in need_offsets_for
+                and isinstance(raw_content, str)
+                and raw_hf is not None
+                and bool(getattr(raw_hf, "is_fast", False))
+            )
+            offsets = None
+            if want_offsets:
+                enc = raw_hf(
+                    msg_txt,
+                    add_special_tokens=False,
+                    return_offsets_mapping=True,
+                )
+                slice_ids = list(enc["input_ids"])
+                offsets = enc["offset_mapping"]
+            else:
+                slice_ids = list(
+                    tokenizer.encode(msg_txt, add_special_tokens=False)
+                )
+
+            t_s = cur_tok
+            t_e = cur_tok + len(slice_ids)
+            if t_e > len(full_ids) or full_ids[t_s:t_e] != slice_ids:
+                need_full_offset_fallback = True
+                break
+
+            char_spans: list[list[int] | None] | None = None
+            if want_offsets and offsets is not None and isinstance(raw_content, str):
+                cpos = msg_txt.find(raw_content)
+                if cpos >= 0:
+                    cend = cpos + len(raw_content)
+                    char_spans = [
+                        [int(o0 - cpos), int(o1 - cpos)]
+                        if (o0 >= cpos and o1 <= cend and o0 < o1)
+                        else None
+                        for (o0, o1) in offsets
+                    ]
+
+            tok_ends.append(t_e)
+            cur_tok = t_e
+            new_metas.append(
+                {
+                    "msg_idx": k,
+                    "role": roles[k],
+                    "start": t_s,
+                    "end": t_e,
+                    "char_spans": char_spans,
+                }
+            )
+
+        if need_full_offset_fallback or cur_tok != len(full_ids):
+            # Fallback: tokenize full_txt once with offset_mapping so even
+            # cross-boundary BPE merges stay 100% aligned with full_ids.
+            if raw_hf is None or not bool(getattr(raw_hf, "is_fast", False)):
+                return None
+            full_enc = raw_hf(
+                full_txt,
+                add_special_tokens=False,
+                return_offsets_mapping=True,
+            )
+            enc_ids = list(full_enc["input_ids"])
+            if enc_ids != full_ids:
+                return None
+            full_offsets = full_enc["offset_mapping"]
+            n_toks = len(full_ids)
+            tok_ends = []
+            msgs_meta = []
+            tok_cursor = 0
+            for k in range(n_msgs):
+                c_s = 0 if k == 0 else char_ends[k - 1]
+                c_e = char_ends[k]
+                t_s = tok_cursor
+                if k == n_msgs - 1:
+                    t_e = n_toks
+                else:
+                    while tok_cursor < n_toks and full_offsets[tok_cursor][1] <= c_e:
+                        tok_cursor += 1
+                    t_e = tok_cursor
+                tok_ends.append(t_e)
+
+                char_spans = None
+                raw_content = messages[k].get("content") if k < len(messages) else None
+                if (
+                    roles[k] == "tool"
+                    and need_offsets_for is not None
+                    and k in need_offsets_for
+                    and isinstance(raw_content, str)
+                ):
+                    msg_txt = full_txt[c_s:c_e]
+                    cpos = msg_txt.find(raw_content)
+                    if cpos >= 0:
+                        abs_s = c_s + cpos
+                        abs_e = abs_s + len(raw_content)
+                        char_spans = [
+                            [int(o0 - abs_s), int(o1 - abs_s)]
+                            if (o0 >= abs_s and o1 <= abs_e and o0 < o1)
+                            else None
+                            for (o0, o1) in full_offsets[t_s:t_e]
+                        ]
+                msgs_meta.append(
+                    {
+                        "msg_idx": k,
+                        "role": roles[k],
+                        "start": t_s,
+                        "end": t_e,
+                        "char_spans": char_spans,
+                    }
+                )
+        else:
+            msgs_meta.extend(new_metas)
+
+        if not tok_ends or tok_ends[-1] != len(full_ids):
+            return None
+
+        new_cache = {
+            "full_txt": full_txt,
+            "roles": roles,
+            "char_ends": char_ends,
+            "tok_ends": tok_ends,
+            "tail_ids": full_ids[max(0, len(full_ids) - 16) :],
+        }
+        return full_ids, {"messages": msgs_meta}, new_cache
 
     @override
     def _process_tokens(

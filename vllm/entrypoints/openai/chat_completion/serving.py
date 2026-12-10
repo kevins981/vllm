@@ -401,16 +401,20 @@ class OpenAIServingChat(GenerateBaseServing):
                 sampling_params.extra_args = extra
 
             # Stateful KV-session eviction metadata (only when vllm_xargs["session_id"] is set)
+            has_inkling_meta = hasattr(self.renderer, "render_inkling2_meta")
+            has_hf_meta = hasattr(self.renderer, "render_hf_chat_meta")
             if (
                 not is_kv_fork
                 and not isinstance(sampling_params, BeamSearchParams)
                 and request.vllm_xargs
                 and request.vllm_xargs.get("session_id")
-                and hasattr(self.renderer, "render_inkling2_meta")
+                and (has_inkling_meta or has_hf_meta)
             ):
                 kv_sid = str(request.vllm_xargs["session_id"])
                 if not hasattr(self, "_kv_session_seen_tools"):
                     self._kv_session_seen_tools: dict[str, set[int]] = {}
+                if not hasattr(self, "_kv_session_hf_cache"):
+                    self._kv_session_hf_cache: dict[str, dict[str, Any]] = {}
                 seen_tools = self._kv_session_seen_tools.setdefault(kv_sid, set())
                 kv_edits_raw = request.vllm_xargs.get("kv_edits")
                 edited_idxs: set[int] = set()
@@ -434,20 +438,51 @@ class OpenAIServingChat(GenerateBaseServing):
                         t.model_dump() if hasattr(t, "model_dump") else t
                         for t in request.tools
                     ]
-                meta_params = ChatParams(
-                    chat_template_kwargs=eff_kwargs,
-                    tool_choice=request.tool_choice,
-                    parallel_tool_calls=(
-                        True
-                        if request.parallel_tool_calls is None
-                        else bool(request.parallel_tool_calls)
-                    ),
-                )
-                meta_res = self.renderer.render_inkling2_meta(
-                    request.messages,
-                    meta_params,
-                    need_offsets_for=need_offsets_for,
-                )
+                meta_res = None
+                if has_inkling_meta:
+                    meta_params = ChatParams(
+                        chat_template_kwargs=eff_kwargs,
+                        tool_choice=request.tool_choice,
+                        parallel_tool_calls=(
+                            True
+                            if request.parallel_tool_calls is None
+                            else bool(request.parallel_tool_calls)
+                        ),
+                    )
+                    meta_res = self.renderer.render_inkling2_meta(
+                        request.messages,
+                        meta_params,
+                        need_offsets_for=need_offsets_for,
+                    )
+                elif has_hf_meta:
+                    eff_kwargs.setdefault(
+                        "add_generation_prompt", request.add_generation_prompt
+                    )
+                    eff_kwargs.setdefault(
+                        "continue_final_message", request.continue_final_message
+                    )
+                    meta_params = request.build_chat_params(
+                        self.chat_template,
+                        self.chat_template_content_format,
+                    ).with_defaults(eff_kwargs)
+                    hf_res = self.renderer.render_hf_chat_meta(
+                        request.messages,
+                        meta_params,
+                        prompt_token_ids=prompt_token_ids,
+                        need_offsets_for=need_offsets_for,
+                        prev_cache=self._kv_session_hf_cache.get(kv_sid),
+                    )
+                    if hf_res is not None:
+                        meta_ids, msg_meta, new_cache = hf_res
+                        if (
+                            kv_sid not in self._kv_session_hf_cache
+                            and len(self._kv_session_hf_cache) >= 64
+                        ):
+                            self._kv_session_hf_cache.pop(
+                                next(iter(self._kv_session_hf_cache))
+                            )
+                        self._kv_session_hf_cache[kv_sid] = new_cache
+                        meta_res = (meta_ids, msg_meta)
                 if meta_res is not None:
                     meta_ids, msg_meta = meta_res
                     if len(meta_ids) == len(prompt_token_ids):

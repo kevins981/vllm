@@ -21,7 +21,11 @@ import torch
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.core.block_pool import BlockPool
@@ -304,7 +308,10 @@ class SessionKVStore:
     ) -> int:
         managers = kv_cache_manager.coordinator.single_type_managers
         for gid in range(len(managers) - 1, -1, -1):
-            if not isinstance(managers[gid], SlidingWindowManager):
+            if isinstance(managers[gid], FullAttentionManager):
+                return gid
+        for gid in range(len(managers) - 1, -1, -1):
+            if not isinstance(managers[gid], (SlidingWindowManager, MambaManager)):
                 return gid
         return len(managers) - 1
 
@@ -721,9 +728,18 @@ class SessionKVStore:
             new_messages_tail = [e.clone() for e in in_entries[m_prev:]]
 
         # 2. Apply exact char-span deletions on past tool messages satisfying
-        #    the 1,024-token SWA horizon (`msg_tok_end <= l_reconciled - 1024`).
+        #    the SWA horizon (`msg_tok_end <= l_reconciled - swa_horizon`).
         kv_edits: dict[int, list[tuple[int, int]]] = request.kv_session_edits or {}
-        horizon_limit = l_reconciled - SWA_HORIZON
+        swa_horizon = max(
+            (
+                _get_sliding_window(m)
+                for m in managers
+                if isinstance(m, SlidingWindowManager)
+            ),
+            default=SWA_HORIZON,
+        )
+        swa_horizon = max(SWA_HORIZON, swa_horizon)
+        horizon_limit = l_reconciled - swa_horizon
 
         updated_prev_msgs = [e.clone() for e in session.messages]
         # Track surviving global token positions in [0 .. l_reconciled)
@@ -1199,27 +1215,57 @@ def execute_kv_compact_ops(
 
     Runs inside `GPUModelRunner.add_requests()` AFTER `zero_block_ids` and
     BEFORE `kv_cache_block_copies` and the model forward pass (outside CUDA
-    graphs). Every layer tensor in `kv_caches_by_layer` has 4D shape
-    `[num_blocks, num_kv_heads, block_size, C]`.
+    graphs). Supports any canonical 4D `[num_kernel_blocks, H, kernel_bs, C]`
+    KV cache view (including virtual block splitting where
+    `scheduler_bs = ratio * kernel_bs`, K=V models like Gemma 4, and
+    cross-layer shared KV views).
     """
     for op in kv_compact_ops:
         for gop in op["group_ops"]:
             group = kv_cache_config.kv_cache_groups[gop["group_id"]]
-            layers = [
-                kv_caches_by_layer[name]
-                for name in group.layer_names
-                if name in kv_caches_by_layer
-            ]
+            # Deduplicate views in case cross-layer KV sharing aliases two
+            # layer names to the exact same physical storage view.
+            layers: list[torch.Tensor] = []
+            seen_views: set[tuple[Any, ...]] = set()
+            for name in group.layer_names:
+                kv = kv_caches_by_layer.get(name)
+                if kv is None:
+                    continue
+                view_key = (
+                    kv.device,
+                    kv.data_ptr(),
+                    tuple(kv.shape),
+                    tuple(kv.stride()),
+                )
+                if view_key in seen_views:
+                    continue
+                seen_views.add(view_key)
+                layers.append(kv)
             if not layers:
                 continue
             device = layers[0].device
+            sched_bs = int(gop["block_size"])
 
             # 1. Whole-block CoW copies (if any)
             cow_copies = gop["cow_copies"]
             if cow_copies:
-                for src_b, dst_b in cow_copies:
-                    for kv in layers:
-                        kv[dst_b].copy_(kv[src_b])
+                for kv in layers:
+                    assert kv.ndim == 4, (
+                        f"Expected 4D KV cache view [B, H, N, C], got {tuple(kv.shape)}"
+                    )
+                    kernel_bs = kv.shape[2]
+                    assert sched_bs % kernel_bs == 0, (
+                        f"scheduler block_size {sched_bs} not divisible by "
+                        f"kernel_block_size {kernel_bs} (shape={tuple(kv.shape)})"
+                    )
+                    ratio = sched_bs // kernel_bs
+                    if ratio == 1:
+                        for src_b, dst_b in cow_copies:
+                            kv[dst_b].copy_(kv[src_b])
+                    else:
+                        kv_sched = kv.unflatten(0, (-1, ratio))
+                        for src_b, dst_b in cow_copies:
+                            kv_sched[dst_b].copy_(kv_sched[src_b])
 
             # 2. Slot copies / window shifts
             src_blocks = gop["src_blocks"]
@@ -1236,16 +1282,43 @@ def execute_kv_compact_ops(
                 gop["dst_offsets"], dtype=torch.int64, device=device
             )
 
-            if gop["is_window_shift"]:
-                for kv in layers:
-                    tmp = kv[src_b_t, :, src_o_t, :].clone()
-                    kv[dst_b_t, :, dst_o_t, :] = tmp
-            else:
-                n = src_b_t.numel()
-                for kv in layers:
+            # Group layers by kernel_bs so index conversion is done once per shape
+            mapped_indices: dict[
+                int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+            ] = {}
+            n = src_b_t.numel()
+            is_window_shift = bool(gop["is_window_shift"])
+            for kv in layers:
+                assert kv.ndim == 4, (
+                    f"Expected 4D KV cache view [B, H, N, C], got {tuple(kv.shape)}"
+                )
+                kernel_bs = kv.shape[2]
+                assert sched_bs % kernel_bs == 0, (
+                    f"scheduler block_size {sched_bs} not divisible by "
+                    f"kernel_block_size {kernel_bs} (shape={tuple(kv.shape)})"
+                )
+                idx = mapped_indices.get(kernel_bs)
+                if idx is None:
+                    ratio = sched_bs // kernel_bs
+                    if ratio == 1:
+                        idx = (src_b_t, src_o_t, dst_b_t, dst_o_t)
+                    else:
+                        idx = (
+                            src_b_t * ratio + torch.div(src_o_t, kernel_bs, rounding_mode="floor"),
+                            src_o_t % kernel_bs,
+                            dst_b_t * ratio + torch.div(dst_o_t, kernel_bs, rounding_mode="floor"),
+                            dst_o_t % kernel_bs,
+                        )
+                    mapped_indices[kernel_bs] = idx
+                kb_src, ko_src, kb_dst, ko_dst = idx
+
+                if is_window_shift:
+                    tmp = kv[kb_src, :, ko_src, :].clone()
+                    kv[kb_dst, :, ko_dst, :] = tmp
+                else:
                     for s in range(0, n, COMPACT_CHUNK_SIZE):
                         e = min(s + COMPACT_CHUNK_SIZE, n)
                         tmp = kv[
-                            src_b_t[s:e], :, src_o_t[s:e], :
+                            kb_src[s:e], :, ko_src[s:e], :
                         ].clone()
-                        kv[dst_b_t[s:e], :, dst_o_t[s:e], :] = tmp
+                        kv[kb_dst[s:e], :, ko_dst[s:e], :] = tmp

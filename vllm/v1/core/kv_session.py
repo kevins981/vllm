@@ -339,6 +339,32 @@ class SessionKVStore:
     ) -> dict[str, Any] | None:
         st = self.sessions.pop(session_id, None)
         if st is None:
+            if not is_reset:
+                prior = self._prior_telemetry.pop(session_id, None)
+                if prior is not None:
+                    mean_live = (
+                        prior["sum_live_blocks_g11"] / prior["turns"]
+                        if prior["turns"] > 0
+                        else 0.0
+                    )
+                    telem = {
+                        "session_id": session_id,
+                        "turns": prior["turns"],
+                        "num_cached_tokens": 0,
+                        "peak_live_blocks_g11": prior["peak_live_blocks_g11"],
+                        "mean_live_blocks_g11": round(mean_live, 2),
+                        "total_evicted_tokens": prior["total_evicted_tokens"],
+                        "total_reclaimed_blocks_g11": prior["total_reclaimed_blocks_g11"],
+                        "total_prefilled_tokens": prior["total_prefilled_tokens"],
+                        "total_suffix_reprefilled_tokens": prior[
+                            "total_suffix_reprefilled_tokens"
+                        ],
+                        "total_compactions": prior["total_compactions"],
+                        "session_resets": prior["session_resets"],
+                        "has_evicted": prior["has_evicted"],
+                    }
+                    self.completed_telemetry[session_id] = telem
+                    return telem
             return self.completed_telemetry.get(session_id)
         pins = self._collect_non_null(st.blocks) + self._collect_non_null(
             st.prefill_ckpt_blocks
@@ -349,6 +375,15 @@ class SessionKVStore:
         st.prefill_ckpt_blocks = None
         telem = st.to_telemetry_dict()
         if is_reset:
+            saved_tool_spans: dict[
+                int, tuple[list[int], list[tuple[int, int] | None]]
+            ] = {}
+            prev_prior = self._prior_telemetry.get(session_id)
+            if prev_prior and prev_prior.get("saved_tool_spans"):
+                saved_tool_spans.update(prev_prior["saved_tool_spans"])
+            for m in st.messages:
+                if m.role == "tool" and m.char_spans is not None:
+                    saved_tool_spans[m.msg_idx] = (list(m.tokens), list(m.char_spans))
             self._prior_telemetry[session_id] = {
                 "turns": st.turns,
                 "peak_live_blocks_g11": st.peak_live_blocks_g11,
@@ -360,6 +395,7 @@ class SessionKVStore:
                 "total_compactions": st.total_compactions,
                 "session_resets": st.session_resets + 1,
                 "has_evicted": st.has_evicted,
+                "saved_tool_spans": saved_tool_spans,
             }
         else:
             self._prior_telemetry.pop(session_id, None)
@@ -546,6 +582,13 @@ class SessionKVStore:
         else:
             prior = self._prior_telemetry.pop(sid, None)
             if prior is not None:
+                saved_spans = prior.get("saved_tool_spans") or {}
+                if saved_spans:
+                    for entry in msg_entries:
+                        if entry.role == "tool" and entry.char_spans is None:
+                            saved = saved_spans.get(entry.msg_idx)
+                            if saved is not None and saved[0] == entry.tokens:
+                                entry.char_spans = list(saved[1])
                 self.sessions[sid] = SessionState(
                     session_id=sid,
                     last_active_ts=time.monotonic(),

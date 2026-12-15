@@ -544,6 +544,11 @@ class Inkling2DSparkModel(nn.Module):
     def compute_base_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """TP-local bf16 base logits (bf16 GEMM, as the reference)."""
         assert self.lm_head is not None
+        qm = getattr(self.lm_head, "quant_method", None)
+        if hasattr(qm, "apply_out_dtype"):
+            return qm.apply_out_dtype(
+                self.lm_head, hidden_states, out_dtype=hidden_states.dtype
+            )
         return linear(hidden_states, self.lm_head.weight)
 
     def markov_step(

@@ -455,6 +455,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                             load_dummy_weights,
                         )
                     self.speculator.free_unused_weights(self.model)
+            # Losslessly compress BF16 target lm_head (frees raw shard; after drafter folded it).
+            if not load_dummy_weights:
+                from vllm.model_executor.layers.lmh_codec import (
+                    maybe_encode_target_lm_head,
+                )
+
+                maybe_encode_target_lm_head(self.model)
         time_after_load = time.perf_counter()
 
         self.model_memory_usage = m.consumed_memory

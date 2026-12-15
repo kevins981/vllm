@@ -432,6 +432,125 @@ void hostar_allgather(torch::Tensor x, torch::Tensor out, int64_t grid, int64_t 
   p.G = grid / 2; p.pf = nullptr; p.pf_vec = 0; p.pf2 = nullptr; p.pf2_vec = 0; p.pf_ld = 0; p.pf_ld_vec = 0;
   hostar_kernel<<<grid, threads, 0, at::cuda::getCurrentCUDAStream()>>>(p);
 }
+
+struct A2AParams {
+  const uint4* send_ptr;
+  const uint4* keep_ptr;
+  uint4* out_ptr;
+  uint4* slot[2][2];
+  int* flags[2];
+  int* state;
+  int rank;
+  long send_nvec;
+  long recv_nvec;
+  long row_vec;
+  int K;
+  int G;
+};
+
+__global__ void __launch_bounds__(512) hostar_alltoall2_kernel(A2AParams p) {
+  __shared__ int s_epoch;
+  const int G = p.G, tid = threadIdx.x, nt = blockDim.x;
+  const bool writer = blockIdx.x < G;
+  const int g = writer ? blockIdx.x : blockIdx.x - G;
+  if (tid == 0) s_epoch = *(volatile int*)&p.state[0];
+  __syncthreads();
+  const int epoch = s_epoch, par = epoch & 1;
+  uint4* mine = p.slot[p.rank][par];
+  const uint4* peer = p.slot[1 - p.rank][par];
+  int* myf = p.flags[p.rank] + (size_t)g * MAXK * FSTRIDE;
+  const int* pf = p.flags[1 - p.rank] + (size_t)g * MAXK * FSTRIDE;
+  const int K = p.K;
+  const long total_chunks = (long)G * K;
+  const long row_vec = p.row_vec;
+
+  if (writer) {
+    // Publish rows destined for peer first so peer reader starts immediately.
+    const long cs = (p.send_nvec + total_chunks - 1) / total_chunks;
+    for (int c = 0; c < K; c++) {
+      long lo = ((long)c * G + g) * cs, hi = lo + cs;
+      if (lo > p.send_nvec) lo = p.send_nvec;
+      if (hi > p.send_nvec) hi = p.send_nvec;
+      long i = lo + tid;
+      for (; i + 3 * nt < hi; i += 4 * nt) {
+        uint4 v0 = p.send_ptr[i], v1 = p.send_ptr[i + nt], v2 = p.send_ptr[i + 2 * nt], v3 = p.send_ptr[i + 3 * nt];
+        st_cs(mine + i, v0); st_cs(mine + i + nt, v1); st_cs(mine + i + 2 * nt, v2); st_cs(mine + i + 3 * nt, v3);
+      }
+      for (; i < hi; i += nt) st_cs(mine + i, p.send_ptr[i]);
+      __syncthreads();
+      if (tid == 0) {
+        __threadfence_system();
+        asm volatile("st.volatile.global.s32 [%0], %1;" :: "l"(myf + c * FSTRIDE), "r"(epoch) : "memory");
+      }
+    }
+    // Copy local-owned shard rows directly into rank's half of [recv_rows, 2 * row_vec] while peer reads.
+    const long stride = (long)G * nt;
+    const long r_off = (long)p.rank * row_vec;
+    for (long i = (long)g * nt + tid; i < p.recv_nvec; i += stride) {
+      long r = i / row_vec, col = i % row_vec;
+      p.out_ptr[(r * 2) * row_vec + r_off + col] = p.keep_ptr[i];
+    }
+  } else {
+    const long cs = (p.recv_nvec + total_chunks - 1) / total_chunks;
+    const long pr_off = (long)(1 - p.rank) * row_vec;
+    for (int c = 0; c < K; c++) {
+      if (tid == 0) {
+        while ((int)(ld_vol(pf + c * FSTRIDE) - epoch) < 0) { }
+        __threadfence_system();
+      }
+      __syncthreads();
+      long lo = ((long)c * G + g) * cs, hi = lo + cs;
+      if (lo > p.recv_nvec) lo = p.recv_nvec;
+      if (hi > p.recv_nvec) hi = p.recv_nvec;
+      long j = lo + tid;
+      for (; j + 3 * nt < hi; j += 4 * nt) {
+        uint4 v0 = ld_cv(peer + j), v1 = ld_cv(peer + j + nt), v2 = ld_cv(peer + j + 2 * nt), v3 = ld_cv(peer + j + 3 * nt);
+        #define A2A_PUT(jj, vv) do { long _r = (jj) / row_vec, _c = (jj) % row_vec; p.out_ptr[(_r * 2) * row_vec + pr_off + _c] = (vv); } while (0)
+        A2A_PUT(j, v0); A2A_PUT(j + nt, v1); A2A_PUT(j + 2 * nt, v2); A2A_PUT(j + 3 * nt, v3);
+        #undef A2A_PUT
+      }
+      for (; j < hi; j += nt) {
+        uint4 v = ld_cv(peer + j);
+        long r = j / row_vec, col = j % row_vec;
+        p.out_ptr[(r * 2) * row_vec + pr_off + col] = v;
+      }
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {
+    __threadfence();
+    int d = atomicAdd(&p.state[1], 1);
+    if (d == (int)gridDim.x - 1) { p.state[1] = 0; __threadfence(); *(volatile int*)&p.state[0] = epoch + 1; }
+  }
+}
+
+void hostar_alltoall2(torch::Tensor send_x, torch::Tensor keep_x, torch::Tensor out,
+                      int64_t row_bytes, int64_t grid, int64_t K, int64_t threads) {
+  TORCH_CHECK(C.init);
+  size_t send_bytes = send_x.numel() * send_x.element_size();
+  size_t recv_bytes = keep_x.numel() * keep_x.element_size();
+  TORCH_CHECK(row_bytes > 0 && row_bytes % 16 == 0);
+  TORCH_CHECK(send_bytes <= C.slot_bytes && recv_bytes <= C.slot_bytes);
+  TORCH_CHECK(send_bytes % row_bytes == 0 && recv_bytes % row_bytes == 0);
+  TORCH_CHECK(K <= MAXK && grid <= 2 * MAXB && grid % 2 == 0);
+  A2AParams p;
+  p.send_ptr = (const uint4*)send_x.data_ptr();
+  p.keep_ptr = (const uint4*)keep_x.data_ptr();
+  p.out_ptr = (uint4*)out.data_ptr();
+  for (int r = 0; r < 2; r++) {
+    for (int q = 0; q < 2; q++) p.slot[r][q] = C.p.slot[r][q];
+    p.flags[r] = C.p.flags[r];
+  }
+  p.state = C.p.state;
+  p.rank = C.p.rank;
+  p.send_nvec = send_bytes / 16;
+  p.recv_nvec = recv_bytes / 16;
+  p.row_vec = row_bytes / 16;
+  p.K = K;
+  p.G = grid / 2;
+  hostar_alltoall2_kernel<<<grid, threads, 0, at::cuda::getCurrentCUDAStream()>>>(p);
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("init", &hostar_init); m.def("trace_enable", &hostar_trace_enable); m.def("trace_dump", &hostar_trace_dump); m.def("allreduce", &hostar_allreduce); m.def("allreduce_pf", &hostar_allreduce_pf); m.def("allgather", &hostar_allgather);
+  m.def("init", &hostar_init); m.def("trace_enable", &hostar_trace_enable); m.def("trace_dump", &hostar_trace_dump); m.def("allreduce", &hostar_allreduce); m.def("allreduce_pf", &hostar_allreduce_pf); m.def("allgather", &hostar_allgather); m.def("alltoall2", &hostar_alltoall2);
 }

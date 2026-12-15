@@ -394,6 +394,14 @@ def all_to_all_vocab_shards(
 
     """
     tp_size = len(send_splits)
+    if tp_size == 2:
+        host_ar = getattr(get_tp_group().device_communicator, "host_ar_comm", None)
+        if host_ar is not None:
+            logits_c = logits_shard.contiguous()
+            if host_ar.should_use_all_to_all2(logits_c, send_splits, num_local_rows):
+                return host_ar.all_to_all_vocab_shards(
+                    logits_c, send_splits, num_local_rows
+                )
     recv = logits_shard.new_empty(tp_size * num_local_rows, logits_shard.shape[-1])
     recv_splits = [num_local_rows] * tp_size
     pynccl_comm = get_tp_pynccl_comm()

@@ -203,7 +203,7 @@ class HostStagedAllReduce:
         for s in inp.shape[dim:]:
             inner *= s
         return (
-            _MIN_BYTES <= nbytes <= _SLOT_BYTES
+            16 <= nbytes <= _SLOT_BYTES
             and nbytes % 16 == 0
             and (inner * inp.element_size()) % 16 == 0
         )
@@ -218,4 +218,36 @@ class HostStagedAllReduce:
         out = torch.empty(shape, dtype=inp.dtype, device=inp.device)
         grid, k = _config(inp.numel() * inp.element_size())
         self.mod.allgather(inp, out, grid, k, 512, inner * inp.element_size())
+        return out
+
+    def should_use_all_to_all2(
+        self, logits_shard: torch.Tensor, send_splits: list[int], num_local_rows: int
+    ) -> bool:
+        if self.disabled or len(send_splits) != 2 or not logits_shard.is_cuda:
+            return False
+        if logits_shard.dim() != 2 or not logits_shard.is_contiguous():
+            return False
+        row_bytes = logits_shard.shape[1] * logits_shard.element_size()
+        if row_bytes == 0 or row_bytes % 16 != 0:
+            return False
+        max_rows = max(send_splits[0], send_splits[1])
+        return max_rows * row_bytes <= _SLOT_BYTES
+
+    def all_to_all_vocab_shards(
+        self, logits_shard: torch.Tensor, send_splits: list[int], num_local_rows: int
+    ) -> torch.Tensor:
+        """Exact 2-rank vocab-shard all-to-all returning [num_local_rows, 2 * shard_width]."""
+        shard_width = logits_shard.shape[1]
+        row_bytes = shard_width * logits_shard.element_size()
+        s0 = send_splits[0]
+        if self.rank == 0:
+            keep_x = logits_shard[:s0]
+            send_x = logits_shard[s0:]
+        else:
+            send_x = logits_shard[:s0]
+            keep_x = logits_shard[s0:]
+        out = logits_shard.new_empty(num_local_rows, 2 * shard_width)
+        max_bytes = max(send_splits[0], send_splits[1]) * row_bytes
+        grid, k = _config(max(max_bytes, 16))
+        self.mod.alltoall2(send_x, keep_x, out, row_bytes, grid, k, 512)
         return out

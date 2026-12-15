@@ -39,10 +39,9 @@ assert _L2PF_MODE in ("hint", "ld", "hybrid"), _L2PF_MODE
 _L2PF_LD_MB = int(os.environ.get("VLLM_HOSTAR_L2PF_LD_MB", "32"))
 _L2PF_LD_BLOCKS = int(os.environ.get("VLLM_HOSTAR_L2PF_LD_BLOCKS", "16"))
 _L2PF2_MAX_BYTES = int(float(os.environ.get("VLLM_HOSTAR_L2PF2_MAX_MB", "-1")) * (1 << 20)) if float(os.environ.get("VLLM_HOSTAR_L2PF2_MAX_MB", "-1")) >= 0 else -1
-# T58 (M1): default raised from 1 MiB to 2.7 MB so mid-size hostar ARs (mixed steps below the 256-token DMA split,
-# up to 255 rows x 5120 bf16) also prefetch the next GEMM's weights into L2. Cache hints only: exact.
-# VLLM_HOSTAR_L2PF_MSG_MAX=1048576 restores the previous gate.
-_L2PF_MSG_MAX = int(os.environ.get("VLLM_HOSTAR_L2PF_MSG_MAX", "2700000"))
+# Gate L2 prefetch to decode/verify sizes (<=512 KiB); larger prefill chunks are
+# compute-bound and lose ~3-4% when extra prefetch blocks compete for SMs/L2.
+_L2PF_MSG_MAX = int(os.environ.get("VLLM_HOSTAR_L2PF_MSG_MAX", "524288"))
 # Bitwise-lossless re-encoding of the AR payload on the PCIe hop (per 32 bf16 values: max-exponent
 # byte + sign/7-bit mantissa + 4-bit exponent offset, raw fallback per block; ~0.77 of the bytes).
 # The peer's decoded partial is bit-identical, so the reduction is unchanged. VLLM_HOSTAR_COMP=0

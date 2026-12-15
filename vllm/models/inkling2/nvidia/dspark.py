@@ -18,6 +18,10 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
+from vllm.distributed.communication_op import (
+    tensor_model_parallel_all_reduce_prefetch,
+)
+from vllm.model_executor.layers.lmh_codec import lm_head_prefetch_tensor
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.linear import (
@@ -69,7 +73,11 @@ class _RMSNorm(nn.Module):
 
 
 def all_reduce_add_rmsnorm(
-    x: torch.Tensor, residual: torch.Tensor, norm: _RMSNorm
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    norm: _RMSNorm,
+    prefetch: torch.Tensor | None = None,
+    prefetch2: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """In place: `residual += all_reduce(x); x = norm(residual)`.
 
@@ -80,7 +88,10 @@ def all_reduce_add_rmsnorm(
     """
     fi_ar = getattr(get_tp_group().device_communicator, "fi_ar_comm", None)
     if fi_ar is None or not fi_ar.should_use_fi_ar(x):
-        return norm(tensor_model_parallel_all_reduce(x), residual)
+        return norm(
+            tensor_model_parallel_all_reduce_prefetch(x, prefetch, prefetch2),
+            residual,
+        )
     from vllm.compilation.passes.fusion.allreduce_rms_fusion import (
         flashinfer_comm,
         flashinfer_trtllm_fused_allreduce_norm,
@@ -312,9 +323,21 @@ class Inkling2DraftLayer(nn.Module):
             residual = x
             x = self.input_layernorm(x)
         else:
-            x = all_reduce_add_rmsnorm(x, residual, self.input_layernorm)
+            x = all_reduce_add_rmsnorm(
+                x,
+                residual,
+                self.input_layernorm,
+                prefetch=self.self_attn.qkv_proj.weight,
+                prefetch2=self.self_attn.o_proj.weight,
+            )
         x = self.self_attn(positions, x, cos_sin_cache)
-        x = all_reduce_add_rmsnorm(x, residual, self.post_attention_layernorm)
+        x = all_reduce_add_rmsnorm(
+            x,
+            residual,
+            self.post_attention_layernorm,
+            prefetch=self.mlp.gate_up_proj.weight,
+            prefetch2=self.mlp.down_proj.weight,
+        )
         return self.mlp(x), residual
 
 
@@ -436,7 +459,13 @@ class Inkling2DSparkDecoder(nn.Module):
         for layer in self.layers:
             x, residual = layer(positions, x, residual, self.cos_sin_cache)
         assert residual is not None
-        return all_reduce_add_rmsnorm(x, residual, self.norm)
+        _ref = getattr(self, "_lm_head_ref", None)
+        return all_reduce_add_rmsnorm(
+            x,
+            residual,
+            self.norm,
+            prefetch=lm_head_prefetch_tensor(_ref[0] if _ref else None),
+        )
 
 
 class Inkling2DSparkModel(nn.Module):
@@ -488,6 +517,7 @@ class Inkling2DSparkModel(nn.Module):
         `embed_tokens` and `lm_head` are aliased by `load_dspark_model`)
         and derive the weights that depend on them."""
         assert self.lm_head is not None and self.lm_head.weight.dtype == torch.bfloat16
+        self.model._lm_head_ref = (self.lm_head,)
         self.model.embed_norm = target_model.model.embed_norm
         head = self.model.markov_head
         head.rnn_bias = torch.empty_like(head.rnn_proj.bias, dtype=torch.float32)

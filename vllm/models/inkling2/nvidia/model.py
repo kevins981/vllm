@@ -575,6 +575,8 @@ class Inkling2ForConditionalGeneration(
         self.lm_head = ParallelLMHead(
             text_config.padded_vocab_size, text_config.hidden_size
         )
+        # 1-tuple avoids nn.Module submodule registration while keeping a ref for L2 prefetch.
+        self.model._lm_head_ref = (self.lm_head,)
         processor = (
             Inkling2LogitsProcessor
             if vllm_config.lora_config is None

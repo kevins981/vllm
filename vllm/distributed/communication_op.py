@@ -14,6 +14,17 @@ def tensor_model_parallel_all_reduce(input_: torch.Tensor) -> torch.Tensor:
     return get_tp_group().all_reduce(input_)
 
 
+def tensor_model_parallel_all_reduce_prefetch(
+    input_: torch.Tensor,
+    prefetch: torch.Tensor | None,
+    prefetch2: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """All-reduce with optional L2 weight prefetch on host-staged AR."""
+    if prefetch is None:
+        return get_tp_group().all_reduce(input_)
+    return get_tp_group().all_reduce_prefetch(input_, prefetch, prefetch2)
+
+
 def tensor_model_parallel_all_gather(
     input_: torch.Tensor, dim: int = -1
 ) -> torch.Tensor:

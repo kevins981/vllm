@@ -208,6 +208,28 @@ def all_reduce_fake(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
     return torch.empty_like(tensor)
 
 
+def all_reduce_prefetch(
+    tensor: torch.Tensor,
+    prefetch: torch.Tensor,
+    prefetch2: torch.Tensor | None,
+    group_name: str,
+) -> torch.Tensor:
+    assert group_name in _groups, f"Group {group_name} is not found."
+    group = _groups[group_name]()
+    if group is None:
+        raise ValueError(f"Group {group_name} is destroyed.")
+    return group._all_reduce_prefetch_out_place(tensor, prefetch, prefetch2)
+
+
+def all_reduce_prefetch_fake(
+    tensor: torch.Tensor,
+    prefetch: torch.Tensor,
+    prefetch2: torch.Tensor | None,
+    group_name: str,
+) -> torch.Tensor:
+    return torch.empty_like(tensor)
+
+
 def reduce_scatter(
     tensor: torch.Tensor, dim: int, world_size: int, group_name: str
 ) -> torch.Tensor:
@@ -400,6 +422,12 @@ direct_register_custom_op(
     op_name="all_reduce",
     op_func=all_reduce,
     fake_impl=all_reduce_fake,
+)
+
+direct_register_custom_op(
+    op_name="all_reduce_prefetch",
+    op_func=all_reduce_prefetch,
+    fake_impl=all_reduce_prefetch_fake,
 )
 
 direct_register_custom_op(
@@ -749,6 +777,35 @@ class GroupCoordinator:
             return torch.ops.vllm.all_reduce(input_, group_name=self.unique_name)
         else:
             return self._all_reduce_out_place(input_)
+
+    def all_reduce_prefetch(
+        self,
+        input_: torch.Tensor,
+        prefetch: torch.Tensor,
+        prefetch2: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """all_reduce that may also warm `prefetch` (the consumer GEMM's
+        weight) in L2 while the all-reduce runs. Same result as all_reduce."""
+        if self.world_size == 1:
+            return input_
+        if self.use_custom_op_call:
+            return torch.ops.vllm.all_reduce_prefetch(
+                input_, prefetch, prefetch2, group_name=self.unique_name
+            )
+        return self._all_reduce_prefetch_out_place(input_, prefetch, prefetch2)
+
+    def _all_reduce_prefetch_out_place(
+        self,
+        input_: torch.Tensor,
+        prefetch: torch.Tensor,
+        prefetch2: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        dc = self.device_communicator
+        if dc is None:
+            raise ValueError("No device communicator found")
+        if getattr(dc, "host_ar_comm", None) is not None:
+            return dc.all_reduce(input_, prefetch=prefetch, prefetch2=prefetch2)
+        return dc.all_reduce(input_)
 
     def _all_reduce_out_place(self, input_: torch.Tensor) -> torch.Tensor:
         if self.device_communicator is None:

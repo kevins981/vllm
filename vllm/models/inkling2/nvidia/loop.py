@@ -18,6 +18,10 @@ import torch
 from torch import nn
 
 from vllm.distributed import tensor_model_parallel_all_reduce
+from vllm.distributed.communication_op import (
+    tensor_model_parallel_all_reduce_prefetch,
+)
+from vllm.model_executor.layers.lmh_codec import lm_head_prefetch_tensor
 
 from ..configs import Inkling2ModelConfig
 from ..quant_config import Inkling2QuantConfig
@@ -227,6 +231,8 @@ class Inkling2LoopModel(Inkling2Model):
         positions: torch.Tensor,
         tau: torch.Tensor | None,
         plan: list[tuple[bool, bool]],
+        next_pf: torch.Tensor | None = None,
+        next_pf2: torch.Tensor | None = None,
     ) -> tuple[int, torch.Tensor]:
         """Run decoder layer `i` in loop pass `pass_idx` on its `inputs`
         (the attention inputs; for a visit with messages from `bank`, the
@@ -290,7 +296,14 @@ class Inkling2LoopModel(Inkling2Model):
                 owner=owner,
             )
         else:
-            attn_reduced = tensor_model_parallel_all_reduce(attn_partial)
+            attn_pf2 = (
+                layer.controller_down
+                if (messages is not None and hasattr(layer, "controller_down"))
+                else None
+            )
+            attn_reduced = tensor_model_parallel_all_reduce_prefetch(
+                attn_partial, layer.mlp.gate.weight, attn_pf2
+            )
             mlp_in = layer.attn_sconv.conv_mix(attn_reduced, *mix_args, owner=owner)
         if messages is not None:
             assert isinstance(layer, Inkling2LoopDecoderLayer)
@@ -325,7 +338,12 @@ class Inkling2LoopModel(Inkling2Model):
         else:
             # The MoE output is all-reduced (in bf16) inside layer.mlp.
             outputs = layer.mlp_sconv.conv_mix(
-                layer.mlp(mlp_in[0], pass_idx=pass_idx),
+                layer.mlp(
+                    mlp_in[0],
+                    pass_idx=pass_idx,
+                    prefetch=next_pf,
+                    prefetch2=next_pf2,
+                ),
                 *mix_args,
                 addend=attn_out,
                 residual=residual,
@@ -391,11 +409,17 @@ class Inkling2LoopModel(Inkling2Model):
                 aux_hidden_states.append(stack[num_blocks].clone())
             if visit + 1 == len(visits):
                 next_query, next_norm = self.attn_res.output_query, self.norm
+                _ref = getattr(self, "_lm_head_ref", None)
+                next_pf = lm_head_prefetch_tensor(_ref[0] if _ref else None)
+                next_pf2 = None
             else:
                 next_i, next_pass = visits[visit + 1]
                 next_query = self.attn_res.attn_queries[next_i - 1]
                 # Messages blend into fp32 mixes; a pass restart discards it.
                 next_norm = None if next_pass else self.layers[next_i].attn_norm
+                next_layer = self.layers[next_i]
+                next_pf = next_layer.attn.qkvr.weight
+                next_pf2 = next_layer.attn.wo_ud.weight
             num_blocks, inputs = self._run_layer(
                 i,
                 pass_idx,
@@ -408,6 +432,8 @@ class Inkling2LoopModel(Inkling2Model):
                 positions,
                 tau,
                 plan,
+                next_pf=next_pf,
+                next_pf2=next_pf2,
             )
         assert inputs is not None
         out = inputs[0]

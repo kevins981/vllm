@@ -20,6 +20,9 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
 )
+from vllm.distributed.communication_op import (
+    tensor_model_parallel_all_reduce_prefetch,
+)
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
@@ -266,6 +269,8 @@ class Inkling2Experts(nn.Module):
         plan,
         reduce: bool = True,
         push: SeqParallel | None = None,
+        prefetch: torch.Tensor | None = None,
+        prefetch2: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
         """`routing` and `quantized` (`x` in the expert layout) are from
         `ops.moe.route` (on Hopper, `routing` is from
@@ -309,7 +314,11 @@ class Inkling2Experts(nn.Module):
             return down, src2dst
         # Each rank's fp32 combine is rounded once to bf16 before the all-reduce.
         out = combine(down, src2dst, self.topk, x.dtype)
-        return out if self.ep_size == 1 else tensor_model_parallel_all_reduce(out)
+        if self.ep_size == 1:
+            return out
+        if prefetch is not None:
+            return tensor_model_parallel_all_reduce_prefetch(out, prefetch, prefetch2)
+        return tensor_model_parallel_all_reduce(out)
 
 
 class Inkling2RoutingCapture(nn.Module):
@@ -358,6 +367,8 @@ class Inkling2MoE(nn.Module):
         push: SeqParallel | None = None,
         lora: ExpertsLoRA | None = None,
         pass_idx: int = 0,
+        prefetch: torch.Tensor | None = None,
+        prefetch2: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
         """bf16 [T, H] -> bf16 [T, H], reduced over the expert-parallel group;
         without `reduce`, the unreduced `(down, src2dst)` of
@@ -392,7 +403,7 @@ class Inkling2MoE(nn.Module):
                 experts.expert_bounds,
                 is_padding,
             )
-            return experts(x, selected, None, None, reduce, push)
+            return experts(x, selected, None, None, reduce, push, prefetch, prefetch2)
         plan = experts.plan(x.shape[0])
         routing, quantized = route(
             x,
@@ -407,4 +418,4 @@ class Inkling2MoE(nn.Module):
             *experts.scales("w13"),
             is_padding,
         )
-        return experts(x, routing, quantized, plan, reduce, push)
+        return experts(x, routing, quantized, plan, reduce, push, prefetch, prefetch2)

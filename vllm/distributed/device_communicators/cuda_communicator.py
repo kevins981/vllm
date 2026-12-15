@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import os
+
 import torch
+import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 import vllm.envs as envs
@@ -112,6 +115,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             if is_symmetric_memory_enabled():
                 register_nccl_symmetric_ops(self.pynccl_comm)
 
+        self.host_ar_comm = None
         self.ca_comm: CustomAllreduce | None = None
         self.qr_comm: QuickAllReduce | None = None
         self.symm_mem_comm: SymmMemCommunicator | None = None
@@ -165,6 +169,26 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 ),
                 register_graph_buffers=register,
             )
+
+        # 2-rank TP without GPU peer-to-peer: all-reduce through shared pinned
+        # host memory (NCCL goes through host memory too, but slower).
+        if (
+            unique_name.split(":")[0] == "tp"
+            and self.world_size == 2
+            and current_platform.is_cuda()
+            and not envs.VLLM_BATCH_INVARIANT
+            and os.environ.get("VLLM_DISABLE_HOST_STAGED_AR", "0") != "1"
+        ):
+            from vllm.distributed.device_communicators.custom_all_reduce import (
+                _can_p2p,
+            )
+
+            if not _can_p2p(dist.get_rank(self.cpu_group), self.world_size):
+                from vllm.distributed.device_communicators.host_staged_ar import (
+                    HostStagedAllReduce,
+                )
+
+                self.host_ar_comm = HostStagedAllReduce(self.cpu_group, self.device)
 
         # AITER custom all-gather/reduce-scatter DP-attention dispatch/combine.
         # AITER requires a torch.distributed-registered group and exchanges IPC
@@ -386,7 +410,14 @@ class CudaCommunicator(DeviceCommunicatorBase):
             scope="global",
         )
 
-    def all_reduce(self, input_):
+    def all_reduce(
+        self,
+        input_,
+        prefetch: torch.Tensor | None = None,
+        prefetch2: torch.Tensor | None = None,
+    ):
+        # prefetch: optional weight of the GEMM that consumes this all-reduce's
+        # result; only the host-staged AR uses it (L2 prefetch, cache hints only).
         fi_ar_comm = self.fi_ar_comm
         use_fi_ar = (
             fi_ar_comm is not None
@@ -431,6 +462,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             out = aiter_ar_comm.custom_all_reduce(input_)
             assert out is not None
             return out
+        host_ar = self.host_ar_comm
+        if host_ar is not None and host_ar.should_use(input_):
+            return host_ar.all_reduce(input_, prefetch, prefetch2)
         ca_comm = self.ca_comm
         if (
             ca_comm is not None
@@ -491,6 +525,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         # gather-before-GEMM uses dim=0 with tp-aligned (uniform) shards.
         if dim < 0:
             dim += input_.dim()
+        host_ar = self.host_ar_comm
+        if host_ar is not None and host_ar.should_use_all_gather(input_, dim):
+            return host_ar.all_gather(input_, dim)
         if dim == 0 and should_nccl_symm_mem_ag_rs():
             return self._all_gather_symm_mem(input_.contiguous())
 

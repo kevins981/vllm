@@ -544,6 +544,15 @@ class Worker(WorkerBase):
             self.device = torch.device(f"cuda:{visible_device_index}")
             torch.accelerator.set_device_index(self.device)
 
+            # Without numactl (--numa-bind unavailable) pin this worker's threads and
+            # first-touch memory (pinned host-AR buffers) to its GPU's NUMA node.
+            if not parallel_config.numa_bind:
+                from vllm.utils import numa_utils
+
+                numa_utils.self_bind_to_device_node(
+                    self.local_rank, f"Worker rank {self.rank}"
+                )
+
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 
             # Initialize the distributed environment BEFORE taking

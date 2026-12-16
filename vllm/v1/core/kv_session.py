@@ -917,6 +917,7 @@ class SessionKVStore:
                                 "dst_blocks": dst_b_ids,
                                 "dst_offsets": dst_offs,
                                 "is_window_shift": True,
+                                "const_pos_delta": l_reconciled - l_new,
                             }
                         )
                 else:
@@ -954,6 +955,7 @@ class SessionKVStore:
                     src_offs = []
                     dst_b_ids = []
                     dst_offs = []
+                    pos_deltas = []
                     for dp in range(first_deleted_pos, l_new):
                         sp = surviving_positions[dp]
                         sb = grp_src[sp // bs]
@@ -962,6 +964,7 @@ class SessionKVStore:
                         src_offs.append(sp % bs)
                         dst_b_ids.append(db.block_id)
                         dst_offs.append(dp % bs)
+                        pos_deltas.append(sp - dp)
 
                     if cow_copies or src_b_ids:
                         group_ops.append(
@@ -974,6 +977,7 @@ class SessionKVStore:
                                 "dst_blocks": dst_b_ids,
                                 "dst_offsets": dst_offs,
                                 "is_window_shift": False,
+                                "pos_deltas": pos_deltas,
                             }
                         )
 
@@ -1205,11 +1209,147 @@ class SessionKVStore:
         )
 
 
+_EXACT_INV_FREQ_ROPE_CLASSES = frozenset(
+    ("RotaryEmbedding", "RotaryEmbeddingBase", "Gemma4RotaryEmbedding")
+)
+
+
+def build_kv_rotary_emb_map(
+    model: Any,
+    kv_caches_by_layer: dict[str, torch.Tensor],
+) -> dict[str, Any]:
+    """Map each KV-cache attention layer name to its enclosing RotaryEmbedding.
+
+    Walks `model.named_modules()` and matches each `layer_name` in
+    `kv_caches_by_layer` to the deepest ancestor module owning a `rotary_emb`
+    with `cos_sin_cache`, `rotary_dim`, and `head_size`. NoPE models (such as
+    Inkling-2-Mini) have no `rotary_emb` and return `{}` (zero-op).
+    """
+    if model is None or not hasattr(model, "named_modules"):
+        return {}
+    rope_by_prefix: dict[str, Any] = {}
+    for mod_name, mod in model.named_modules():
+        rope = getattr(mod, "rotary_emb", None)
+        if (
+            rope is not None
+            and hasattr(rope, "cos_sin_cache")
+            and hasattr(rope, "rotary_dim")
+            and hasattr(rope, "head_size")
+        ):
+            rope_by_prefix[mod_name] = rope
+    if not rope_by_prefix:
+        return {}
+    out: dict[str, Any] = {}
+    for layer_name in kv_caches_by_layer:
+        parts = layer_name.split(".")
+        for depth in range(len(parts) - 1, -1, -1):
+            prefix = ".".join(parts[:depth])
+            if prefix in rope_by_prefix:
+                out[layer_name] = rope_by_prefix[prefix]
+                break
+    if out:
+        logger.info(
+            "KV-session compaction RoPE shift-back enabled for %d/%d layers.",
+            len(out),
+            len(kv_caches_by_layer),
+        )
+    return out
+
+
+def _get_rope_inv_freq(rope: Any, device: torch.device) -> torch.Tensor | None:
+    """Return cached float32 inv_freq on `device` for exact-frequency RoPE modules."""
+    if (
+        type(rope).__name__ not in _EXACT_INV_FREQ_ROPE_CLASSES
+        or not hasattr(rope, "_compute_inv_freq")
+        or not hasattr(rope, "base")
+    ):
+        return None
+    cached = getattr(rope, "_kv_compact_inv_freq", None)
+    if cached is None or cached.device != device:
+        cached = rope._compute_inv_freq(rope.base).to(
+            device=device, dtype=torch.float32
+        )
+        try:
+            rope._kv_compact_inv_freq = cached
+        except Exception:
+            pass
+    return cached
+
+
+def _apply_inverse_rope_inplace(
+    tmp: torch.Tensor,
+    rope: Any,
+    deltas: int | torch.Tensor,
+) -> None:
+    """Rotate moved cached Keys in `tmp[..., :rotary_dim]` by `-deltas`.
+
+    `tmp` has shape `[M, H, C]` where dense K occupies `tmp[..., :head_size]`
+    and V occupies `tmp[..., head_size:2*head_size]`. Because forward RoPE at
+    position `sp` applied `R(+sp)`, rotating by `R(-delta)` with
+    `delta = sp - dp >= 0` produces `R(dp) @ K_raw` without touching V.
+    """
+    head_size = int(getattr(rope, "head_size", 0))
+    rotary_dim = int(getattr(rope, "rotary_dim", 0))
+    if (
+        head_size <= 0
+        or rotary_dim <= 0
+        or rotary_dim > head_size
+        or tmp.shape[-1] < 2 * head_size
+        or tmp.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+    ):
+        return
+
+    device = tmp.device
+    inv_freq = _get_rope_inv_freq(rope, device)
+    if isinstance(deltas, int):
+        if deltas <= 0:
+            return
+        if inv_freq is not None:
+            angles = float(deltas) * inv_freq
+            cos = angles.cos().view(1, 1, -1)
+            sin = angles.sin().view(1, 1, -1)
+        else:
+            cs_cache = rope.cos_sin_cache
+            if cs_cache.device != device:
+                cs_cache = cs_cache.to(device)
+            cs = cs_cache[deltas].float()
+            cos, sin = cs.chunk(2, dim=-1)
+            inv_n = torch.rsqrt((cos * cos + sin * sin).clamp_min(1e-12))
+            cos = (cos * inv_n).view(1, 1, -1)
+            sin = (sin * inv_n).view(1, 1, -1)
+    else:
+        if deltas.numel() == 0:
+            return
+        if inv_freq is not None:
+            angles = deltas.float().unsqueeze(-1) * inv_freq.unsqueeze(0)
+            cos = angles.cos().unsqueeze(1)
+            sin = angles.sin().unsqueeze(1)
+        else:
+            cs_cache = rope.cos_sin_cache
+            if cs_cache.device != device:
+                cs_cache = cs_cache.to(device)
+            cs = cs_cache[deltas].float()
+            cos, sin = cs.chunk(2, dim=-1)
+            inv_n = torch.rsqrt((cos * cos + sin * sin).clamp_min(1e-12))
+            cos = (cos * inv_n).unsqueeze(1)
+            sin = (sin * inv_n).unsqueeze(1)
+
+    k = tmp[..., :rotary_dim].float()
+    if bool(getattr(rope, "is_neox_style", True)):
+        x1, x2 = k.chunk(2, dim=-1)
+        out = torch.cat((x1 * cos + x2 * sin, x2 * cos - x1 * sin), dim=-1)
+    else:
+        x1, x2 = k[..., ::2], k[..., 1::2]
+        out = torch.stack((x1 * cos + x2 * sin, x2 * cos - x1 * sin), dim=-1).flatten(-2)
+    tmp[..., :rotary_dim] = out.to(tmp.dtype)
+
+
 @torch.inference_mode()
 def execute_kv_compact_ops(
     kv_caches_by_layer: dict[str, torch.Tensor],
     kv_cache_config: KVCacheConfig,
     kv_compact_ops: list[dict[str, Any]],
+    rotary_emb_by_layer: dict[str, Any] | None = None,
 ) -> None:
     """Execute planned KV slot compactions & SWA/conv window shifts on GPU.
 
@@ -1217,15 +1357,15 @@ def execute_kv_compact_ops(
     BEFORE `kv_cache_block_copies` and the model forward pass (outside CUDA
     graphs). Supports any canonical 4D `[num_kernel_blocks, H, kernel_bs, C]`
     KV cache view (including virtual block splitting where
-    `scheduler_bs = ratio * kernel_bs`, K=V models like Gemma 4, and
-    cross-layer shared KV views).
+    `scheduler_bs = ratio * kernel_bs`, K=V models like Gemma 4, cross-layer
+    shared KV views, and RoPE key shift-back for RoPE models).
     """
     for op in kv_compact_ops:
         for gop in op["group_ops"]:
             group = kv_cache_config.kv_cache_groups[gop["group_id"]]
             # Deduplicate views in case cross-layer KV sharing aliases two
             # layer names to the exact same physical storage view.
-            layers: list[torch.Tensor] = []
+            layers: list[tuple[str, torch.Tensor]] = []
             seen_views: set[tuple[Any, ...]] = set()
             for name in group.layer_names:
                 kv = kv_caches_by_layer.get(name)
@@ -1240,16 +1380,16 @@ def execute_kv_compact_ops(
                 if view_key in seen_views:
                     continue
                 seen_views.add(view_key)
-                layers.append(kv)
+                layers.append((name, kv))
             if not layers:
                 continue
-            device = layers[0].device
+            device = layers[0][1].device
             sched_bs = int(gop["block_size"])
 
             # 1. Whole-block CoW copies (if any)
             cow_copies = gop["cow_copies"]
             if cow_copies:
-                for kv in layers:
+                for _, kv in layers:
                     assert kv.ndim == 4, (
                         f"Expected 4D KV cache view [B, H, N, C], got {tuple(kv.shape)}"
                     )
@@ -1281,6 +1421,13 @@ def execute_kv_compact_ops(
             dst_o_t = torch.tensor(
                 gop["dst_offsets"], dtype=torch.int64, device=device
             )
+            const_pos_delta = int(gop.get("const_pos_delta") or 0)
+            raw_pos_deltas = gop.get("pos_deltas")
+            pos_deltas_t = (
+                torch.tensor(raw_pos_deltas, dtype=torch.int64, device=device)
+                if raw_pos_deltas is not None
+                else None
+            )
 
             # Group layers by kernel_bs so index conversion is done once per shape
             mapped_indices: dict[
@@ -1288,7 +1435,7 @@ def execute_kv_compact_ops(
             ] = {}
             n = src_b_t.numel()
             is_window_shift = bool(gop["is_window_shift"])
-            for kv in layers:
+            for layer_name, kv in layers:
                 assert kv.ndim == 4, (
                     f"Expected 4D KV cache view [B, H, N, C], got {tuple(kv.shape)}"
                 )
@@ -1311,9 +1458,16 @@ def execute_kv_compact_ops(
                         )
                     mapped_indices[kernel_bs] = idx
                 kb_src, ko_src, kb_dst, ko_dst = idx
+                rope = (
+                    rotary_emb_by_layer.get(layer_name)
+                    if rotary_emb_by_layer
+                    else None
+                )
 
                 if is_window_shift:
                     tmp = kv[kb_src, :, ko_src, :].clone()
+                    if rope is not None and const_pos_delta > 0:
+                        _apply_inverse_rope_inplace(tmp, rope, const_pos_delta)
                     kv[kb_dst, :, ko_dst, :] = tmp
                 else:
                     for s in range(0, n, COMPACT_CHUNK_SIZE):
@@ -1321,4 +1475,6 @@ def execute_kv_compact_ops(
                         tmp = kv[
                             kb_src[s:e], :, ko_src[s:e], :
                         ].clone()
+                        if rope is not None and pos_deltas_t is not None:
+                            _apply_inverse_rope_inplace(tmp, rope, pos_deltas_t[s:e])
                         kv[kb_dst[s:e], :, ko_dst[s:e], :] = tmp

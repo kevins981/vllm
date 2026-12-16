@@ -1410,12 +1410,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Execute stateful KV-session slot compactions / window shifts after
         # zeroing fresh blocks and before partial-hit CoW copies or forward.
         if scheduler_output.kv_compact_ops:
-            from vllm.v1.core.kv_session import execute_kv_compact_ops
+            from vllm.v1.core.kv_session import (
+                build_kv_rotary_emb_map,
+                execute_kv_compact_ops,
+            )
+
+            rope_map = getattr(self, "_kv_rotary_emb_by_layer", None)
+            if rope_map is None:
+                rope_map = build_kv_rotary_emb_map(self.model, self.kv_caches_by_layer)
+                self._kv_rotary_emb_by_layer = rope_map
 
             execute_kv_compact_ops(
                 self.kv_caches_by_layer,
                 self.kv_cache_config,
                 scheduler_output.kv_compact_ops,
+                rotary_emb_by_layer=rope_map,
             )
 
         # Apply copy-on-write block copies for partial prefix-cache hits, after

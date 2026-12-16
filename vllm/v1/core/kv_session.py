@@ -685,49 +685,117 @@ class SessionKVStore:
         m_prev = len(session.messages)
         if len(in_entries) < m_prev or in_prefix != session.prefix_tokens:
             # Conversation was reset or incompatible -> free old session & cold start
-            self.free_session(sid, kv_cache_manager.block_pool)
+            logger.warning(
+                "kv_session %s reset (prefix/entries mismatch): len_in=%d m_prev=%d "
+                "prefix_eq=%s len_in_prefix=%d len_sess_prefix=%d",
+                sid,
+                len(in_entries),
+                m_prev,
+                in_prefix == session.prefix_tokens,
+                len(in_prefix),
+                len(session.prefix_tokens),
+            )
+            self.free_session(sid, kv_cache_manager.block_pool, is_reset=True)
             return None
 
         # Verify roles match for existing messages
         for i in range(m_prev):
             if in_entries[i].role != session.messages[i].role:
-                self.free_session(sid, kv_cache_manager.block_pool)
+                logger.warning(
+                    "kv_session %s reset (role mismatch at idx=%d): in=%s sess=%s",
+                    sid,
+                    i,
+                    in_entries[i].role,
+                    session.messages[i].role,
+                )
+                self.free_session(sid, kv_cache_manager.block_pool, is_reset=True)
                 return None
 
         # 1. Reconcile assistant message G_{t-1} at index m_prev (if present)
         managers = kv_cache_manager.coordinator.single_type_managers
         block_pool = kv_cache_manager.block_pool
+        has_mamba = any(isinstance(m, MambaManager) for m in managers)
         use_ckpt = False
         if len(in_entries) > m_prev and in_entries[m_prev].role == "assistant":
             asst_in = in_entries[m_prev].tokens
             lcp = _lcp_len(asst_in, session.generated_tokens)
             l_reconciled = session.prefill_len + lcp
-            if l_reconciled < session.num_cached_tokens:
-                # Check if rolling back breaks any SlidingWindow group
-                for gid, mgr in enumerate(managers):
-                    if isinstance(mgr, SlidingWindowManager):
-                        w_keep = min(_get_sliding_window(mgr) - 1, l_reconciled)
-                        if w_keep > 0:
-                            start_blk = (l_reconciled - w_keep) // mgr.block_size
-                            if (
-                                start_blk >= len(session.blocks[gid])
-                                or session.blocks[gid][start_blk].is_null
-                            ):
-                                use_ckpt = True
+            tito_reconciled = False
+            if (
+                has_mamba
+                and l_reconciled < session.num_cached_tokens
+                and session.generated_tokens
+            ):
+                # Mamba/GDN recurrent state cannot roll back to an earlier token.
+                # Chat-template round-tripping (e.g., Qwen |trim or \n vs \n\n
+                # before <tool_call>) can alter 1 whitespace token inside asst_in
+                # even though the client did not modify the assistant message.
+                # Preserve exact generated tokens (TITO) when lengths closely match.
+                g_full = list(session.generated_tokens) + list(
+                    session.trailing_generated_tokens
+                )
+                if abs(len(asst_in) - len(g_full)) <= max(64, len(g_full) // 10):
+                    stop_toks = list(session.trailing_generated_tokens)
+                    post_stop_suffix: list[int] = []
+                    if stop_toks:
+                        search_start = max(0, len(asst_in) - 16)
+                        stop_len = len(stop_toks)
+                        for pos in range(len(asst_in) - stop_len, search_start - 1, -1):
+                            if asst_in[pos : pos + stop_len] == stop_toks:
+                                post_stop_suffix = list(asst_in[pos + stop_len :])
                                 break
-                if use_ckpt:
-                    if session.prefill_ckpt_blocks is not None:
-                        l_reconciled = session.prefill_len
-                        lcp = 0
-                    else:
-                        # Cannot roll back safely; cold start
-                        self.free_session(sid, block_pool)
-                        return None
-            # Tail tokens to prefill: remainder of assistant message + all newer messages
-            tail_tokens = list(asst_in[lcp:])
-            for e in in_entries[m_prev + 1 :]:
-                tail_tokens.extend(e.tokens)
-            new_messages_tail = [e.clone() for e in in_entries[m_prev:]]
+                    l_reconciled = session.num_cached_tokens
+                    reconciled_asst = g_full + post_stop_suffix
+                    tail_tokens = stop_toks + post_stop_suffix
+                    for e in in_entries[m_prev + 1 :]:
+                        tail_tokens.extend(e.tokens)
+                    new_messages_tail = [e.clone() for e in in_entries[m_prev:]]
+                    new_messages_tail[0].tokens = reconciled_asst
+                    tito_reconciled = True
+                    logger.info(
+                        "kv_session %s TITO assistant reconcile (mamba): "
+                        "lcp=%d/%d len_in=%d len_g=%d post_stop=%d",
+                        sid,
+                        lcp,
+                        len(session.generated_tokens),
+                        len(asst_in),
+                        len(g_full),
+                        len(post_stop_suffix),
+                    )
+            if not tito_reconciled:
+                if l_reconciled < session.num_cached_tokens:
+                    # Check if rolling back breaks any SlidingWindow group
+                    for gid, mgr in enumerate(managers):
+                        if isinstance(mgr, SlidingWindowManager):
+                            w_keep = min(_get_sliding_window(mgr) - 1, l_reconciled)
+                            if w_keep > 0:
+                                start_blk = (l_reconciled - w_keep) // mgr.block_size
+                                if (
+                                    start_blk >= len(session.blocks[gid])
+                                    or session.blocks[gid][start_blk].is_null
+                                ):
+                                    use_ckpt = True
+                                    break
+                    if use_ckpt:
+                        if session.prefill_ckpt_blocks is not None:
+                            l_reconciled = session.prefill_len
+                            lcp = 0
+                        else:
+                            # Cannot roll back safely; cold start
+                            logger.warning(
+                                "kv_session %s reset (SWA rollback without ckpt): "
+                                "l_reconciled=%d num_cached=%d",
+                                sid,
+                                l_reconciled,
+                                session.num_cached_tokens,
+                            )
+                            self.free_session(sid, block_pool, is_reset=True)
+                            return None
+                # Tail tokens to prefill: remainder of assistant message + all newer messages
+                tail_tokens = list(asst_in[lcp:])
+                for e in in_entries[m_prev + 1 :]:
+                    tail_tokens.extend(e.tokens)
+                new_messages_tail = [e.clone() for e in in_entries[m_prev:]]
         else:
             # No new assistant message (e.g. user appended directly)
             if session.generated_tokens:
@@ -735,7 +803,13 @@ class SessionKVStore:
                     use_ckpt = True
                     l_reconciled = session.prefill_len
                 else:
-                    self.free_session(sid, block_pool)
+                    logger.warning(
+                        "kv_session %s reset (no new assistant msg, no ckpt): "
+                        "len_gen=%d",
+                        sid,
+                        len(session.generated_tokens),
+                    )
+                    self.free_session(sid, block_pool, is_reset=True)
                     return None
             else:
                 l_reconciled = session.num_cached_tokens
@@ -746,9 +820,16 @@ class SessionKVStore:
 
         # Mamba/GDN recurrent states mutate in-place during decode and cannot be
         # rolled back to an earlier token position; fall back to cold APC prefill.
-        has_mamba = any(isinstance(m, MambaManager) for m in managers)
         if has_mamba and (use_ckpt or l_reconciled < session.num_cached_tokens):
-            self.free_session(sid, block_pool)
+            logger.warning(
+                "kv_session %s reset (mamba rollback): use_ckpt=%s "
+                "l_reconciled=%d num_cached=%d",
+                sid,
+                use_ckpt,
+                l_reconciled,
+                session.num_cached_tokens,
+            )
+            self.free_session(sid, block_pool, is_reset=True)
             return None
 
         # 2. Apply exact char-span deletions on past tool messages satisfying
@@ -823,7 +904,13 @@ class SessionKVStore:
         # Ensure at least 1 token to prefill (vLLM invariant)
         if not tail_tokens:
             if l_new == 0 or has_mamba:
-                self.free_session(sid, block_pool)
+                logger.warning(
+                    "kv_session %s reset (empty tail_tokens): l_new=%d has_mamba=%s",
+                    sid,
+                    l_new,
+                    has_mamba,
+                )
+                self.free_session(sid, block_pool, is_reset=True)
                 return None
             # Rewind 1 token into tail_tokens (only safe if no compaction & no Mamba)
             if evicted_tokens == 0:
@@ -833,7 +920,12 @@ class SessionKVStore:
                 l_new -= 1
                 l_reconciled -= 1
             else:
-                self.free_session(sid, block_pool)
+                logger.warning(
+                    "kv_session %s reset (empty tail_tokens after eviction=%d)",
+                    sid,
+                    evicted_tokens,
+                )
+                self.free_session(sid, block_pool, is_reset=True)
                 return None
 
         new_prompt_tokens = compacted_prefix + tail_tokens
@@ -876,7 +968,16 @@ class SessionKVStore:
                         else 0
                     )
                     if live_idx >= len(grp_src) or grp_src[live_idx].is_null:
-                        self.free_session(sid, block_pool)
+                        logger.warning(
+                            "kv_session %s reset (mamba live_idx missing, no-evict): "
+                            "gid=%d live_idx=%d len_grp=%d l_new=%d",
+                            sid,
+                            gid,
+                            live_idx,
+                            len(grp_src),
+                            l_new,
+                        )
+                        self.free_session(sid, block_pool, is_reset=True)
                         return None
                     if grp_src[live_idx].ref_cnt > 1:
                         needed_mamba += 1
@@ -939,7 +1040,16 @@ class SessionKVStore:
                         else 0
                     )
                     if src_idx >= len(grp_src) or grp_src[src_idx].is_null:
-                        self.free_session(sid, block_pool)
+                        logger.warning(
+                            "kv_session %s reset (mamba src_idx missing, compact): "
+                            "gid=%d src_idx=%d len_grp=%d l_reconciled=%d",
+                            sid,
+                            gid,
+                            src_idx,
+                            len(grp_src),
+                            l_reconciled,
+                        )
+                        self.free_session(sid, block_pool, is_reset=True)
                         return None
                     needed_fresh += 1
                 elif isinstance(mgr, SlidingWindowManager):

@@ -15,6 +15,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
     fused_allreduce_gemma_rms_norm,
 )
+from vllm.model_executor.layers.lmh_codec import lm_head_prefetch_tensor
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -144,8 +145,10 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
         if mtp_layer.mlp_output_is_partial:
             # The MTP layer's MLP/MoE output is an un-reduced TP partial;
             # fuse its all-reduce into the final norm.
+            _lm_owner = getattr(self, "_lm_head_owner", None)
+            _lm_pf = lm_head_prefetch_tensor(_lm_owner[0].lm_head if _lm_owner else None)
             hidden_states, _ = fused_allreduce_gemma_rms_norm(
-                hidden_states, residual, self.norm
+                hidden_states, residual, self.norm, prefetch=_lm_pf
             )
         else:
             hidden_states, _ = self.norm(hidden_states, residual)
@@ -190,6 +193,8 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
             self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
 
         self.logits_processor = LogitsProcessor(config.vocab_size)
+        if hasattr(self.lm_head, "weight"):
+            self.model._lm_head_owner = [self]
 
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors

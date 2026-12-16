@@ -17,7 +17,10 @@ numerically identical to the unfused model path.
 import torch
 
 import vllm.envs as envs
-from vllm.distributed.communication_op import tensor_model_parallel_all_reduce
+from vllm.distributed.communication_op import (
+    tensor_model_parallel_all_reduce,
+    tensor_model_parallel_all_reduce_prefetch,
+)
 from vllm.distributed.parallel_state import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -144,6 +147,9 @@ def fused_allreduce_gemma_rms_norm(
     hidden_states: torch.Tensor,
     residual: torch.Tensor,
     norm: GemmaRMSNorm,
+    *,
+    prefetch: torch.Tensor | None = None,
+    prefetch2: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """All-reduce `hidden_states` + add `residual` + GemmaRMSNorm, fused.
 
@@ -193,7 +199,9 @@ def fused_allreduce_gemma_rms_norm(
         )
 
     # Fallback: explicit all-reduce + GemmaRMSNorm (matches the unfused model).
-    reduced = tensor_model_parallel_all_reduce(hidden_states)
+    reduced = tensor_model_parallel_all_reduce_prefetch(
+        hidden_states, prefetch, prefetch2
+    )
     return norm(reduced, residual)
 
 

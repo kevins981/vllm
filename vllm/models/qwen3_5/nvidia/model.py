@@ -44,6 +44,10 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
+from vllm.distributed.communication_op import (
+    tensor_model_parallel_all_reduce_prefetch,
+)
+from vllm.model_executor.layers.lmh_codec import lm_head_prefetch_tensor
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
     flashinfer_trtllm_fused_allreduce_norm,
@@ -235,6 +239,8 @@ class Qwen3_5RMSNorm(nn.Module):
         linear: LinearBase | None,
         *,
         write_y: bool = False,
+        prefetch: torch.Tensor | None = None,
+        prefetch2: torch.Tensor | None = None,
     ) -> tuple[QuantizedActivation | None, torch.Tensor | None, torch.Tensor]:
         """`forward` with the preceding TP all-reduce (`reduce_inputs`)
         and the consumer `linear`'s input quantization fused in.
@@ -251,7 +257,9 @@ class Qwen3_5RMSNorm(nn.Module):
         if key is None:
             if allreduce:
                 assert residual is not None
-                return None, *fused_allreduce_gemma_rms_norm(x, residual, self)
+                return None, *fused_allreduce_gemma_rms_norm(
+                    x, residual, self, prefetch=prefetch, prefetch2=prefetch2
+                )
             if residual is None:
                 return None, self(x), x
             return None, *self(x, residual)
@@ -272,7 +280,7 @@ class Qwen3_5RMSNorm(nn.Module):
                 return out
             # No FlashInfer AR+norm (unavailable or above its workspace
             # budget): explicit all-reduce, then the Triton norm-quant.
-            x = tensor_model_parallel_all_reduce(x)
+            x = tensor_model_parallel_all_reduce_prefetch(x, prefetch, prefetch2)
         q, block_scale, y = gemma_add_rms_norm_quant(
             x, residual, self.weight, self.variance_epsilon, scale, key, write_y
         )
@@ -431,12 +439,15 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         # can. layer_scale commutes with the deferred all-reduce.
         is_gdn = self.layer_type == "linear_attention"
         in_proj = self.linear_attn.in_proj_qkvz if is_gdn else self.self_attn.qkv_proj
+        out_proj = self.linear_attn.out_proj if is_gdn else self.self_attn.o_proj
         # GDN's in_proj_ba reads the unquantized normed activation.
         in_proj_input, hidden_states, residual = self.input_layernorm.forward_fused(
             hidden_states,
             residual,
             in_proj,
             write_y=is_gdn,
+            prefetch=getattr(in_proj, "weight", None),
+            prefetch2=getattr(out_proj, "weight", None),
         )
         if is_gdn:
             hidden_states = self.linear_attn.forward_cuda(
@@ -460,9 +471,14 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
 
         # The MoE router needs the unquantized activation.
         gate_up = self.mlp.gate_up_proj if isinstance(self.mlp, Qwen3NextMLP) else None
+        mlp_down = self.mlp.down_proj if isinstance(self.mlp, Qwen3NextMLP) else None
         mlp_input, hidden_states, residual = (
             self.post_attention_layernorm.forward_fused(
-                hidden_states, residual, gate_up
+                hidden_states,
+                residual,
+                gate_up,
+                prefetch=getattr(gate_up, "weight", None),
+                prefetch2=getattr(mlp_down, "weight", None),
             )
         )
         hidden_states = self.mlp(hidden_states if mlp_input is None else mlp_input)
@@ -632,8 +648,10 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
         if self.mlp_output_is_partial:
             # The last layer's MLP/MoE output is an un-reduced TP partial;
             # fuse its all-reduce into the final norm.
+            _lm_owner = getattr(self, "_lm_head_owner", None)
+            _lm_pf = lm_head_prefetch_tensor(_lm_owner[0].lm_head if _lm_owner else None)
             hidden_states, _ = fused_allreduce_gemma_rms_norm(
-                hidden_states, residual, self.norm
+                hidden_states, residual, self.norm, prefetch=_lm_pf
             )
         else:
             hidden_states, _ = self.norm(hidden_states, residual)
@@ -721,6 +739,8 @@ class Qwen3_5ForCausalLMBase(
             self.lm_head = PPMissingLayer()
 
         self.logits_processor = LogitsProcessor(config.vocab_size)
+        if get_pp_group().is_last_rank and hasattr(self.lm_head, "weight"):
+            self.model._lm_head_owner = [self]
         self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
             self.model.make_empty_intermediate_tensors
         )

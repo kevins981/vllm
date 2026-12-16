@@ -1513,12 +1513,22 @@ class HfRenderer(BaseRenderer[HfTokenizer]):
             sub_kw = dict(ct_kwargs)
             sub_kw["add_generation_prompt"] = agp
             sub_kw["continue_final_message"] = False
-            sub_txt = safe_apply_chat_template(
-                model_config,
-                tokenizer,
-                conversation[: k + 1],
-                **sub_kw,
-            )
+            prev_c = char_ends[-1] if char_ends else 0
+            try:
+                sub_txt = safe_apply_chat_template(
+                    model_config,
+                    tokenizer,
+                    conversation[: k + 1],
+                    **sub_kw,
+                )
+            except Exception:
+                # Some HF templates (e.g. Qwen3.5/3.8) reject a standalone leading
+                # system-only prefix ("No user query found in messages."). Merge
+                # leading non-tool prefix into the next message boundary cleanly.
+                if role_k != "tool":
+                    char_ends.append(prev_c)
+                    continue
+                return None
             if not isinstance(sub_txt, str):
                 return None
             if full_txt.startswith(sub_txt):
@@ -1529,7 +1539,6 @@ class HfRenderer(BaseRenderer[HfTokenizer]):
                 c_end = 0
                 while c_end < lim and sub_txt[c_end] == full_txt[c_end]:
                     c_end += 1
-            prev_c = char_ends[-1] if char_ends else 0
             if c_end < prev_c:
                 c_end = prev_c
             char_ends.append(c_end)

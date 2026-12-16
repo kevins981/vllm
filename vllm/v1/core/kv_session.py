@@ -261,9 +261,12 @@ class PreparedForkTurn:
     orig_sp_max_tokens: int | None
     already_stitched: bool
     disable_apc: bool = True
+    compact_op: dict[str, Any] | None = None
+    newly_allocated_blocks: list[KVCacheBlock] = field(default_factory=list)
 
     def abort(self, block_pool: BlockPool, request: Request) -> None:
-        # Read-only fork allocates zero blocks during prepare_fork_request.
+        if self.newly_allocated_blocks:
+            block_pool.free_blocks(self.newly_allocated_blocks)
         if not self.already_stitched and self.orig_prompt_tokens is not None:
             request.replace_prompt_tokens(self.orig_prompt_tokens, disable_apc=False)
             if self.orig_max_tokens is not None:
@@ -278,13 +281,17 @@ class PreparedForkTurn:
         self, block_pool: BlockPool, request: Request
     ) -> tuple[dict[str, Any] | None, list[KVCacheBlock]]:
         # Never mutate the source SessionState.
+        # Release extra allocation refs for any private Mamba CoW blocks
+        # (add_local_computed_blocks already touched them for the fork req).
+        if self.newly_allocated_blocks:
+            block_pool.free_blocks(self.newly_allocated_blocks)
         if not self.already_stitched:
             request._kv_fork_stitched = True
             request._kv_fork_cached_len = self.num_new_computed_tokens
             self.store.total_forks += 1
             self.store.total_fork_cached_tokens += self.num_new_computed_tokens
             self.store.total_fork_prefill_tokens += self.prefill_tokens
-        return None, []
+        return self.compact_op, []
 
 
 class SessionKVStore:
@@ -462,7 +469,17 @@ class SessionKVStore:
         l_tokens: int,
         null_block: KVCacheBlock,
     ) -> list[KVCacheBlock]:
-        """Keep only live blocks up to `l_tokens`, replacing pre-window SWA/conv blocks with null_block."""
+        """Keep only live blocks up to `l_tokens`, replacing pre-window SWA/conv/mamba blocks with null_block."""
+        if isinstance(mgr, MambaManager):
+            if not grp or l_tokens <= 0:
+                return []
+            if not getattr(mgr, "prefix_caching", False):
+                return [grp[0]]
+            live_idx = (l_tokens - 1) // mgr.block_size
+            if live_idx >= len(grp):
+                n_blks = min(cdiv(l_tokens, mgr.block_size), len(grp))
+                return list(grp[:n_blks])
+            return [null_block] * live_idx + [grp[live_idx]]
         n_blks = min(cdiv(l_tokens, mgr.block_size), len(grp))
         if isinstance(mgr, SlidingWindowManager):
             skip_blks = max(
@@ -727,6 +744,13 @@ class SessionKVStore:
                 tail_tokens.extend(e.tokens)
             new_messages_tail = [e.clone() for e in in_entries[m_prev:]]
 
+        # Mamba/GDN recurrent states mutate in-place during decode and cannot be
+        # rolled back to an earlier token position; fall back to cold APC prefill.
+        has_mamba = any(isinstance(m, MambaManager) for m in managers)
+        if has_mamba and (use_ckpt or l_reconciled < session.num_cached_tokens):
+            self.free_session(sid, block_pool)
+            return None
+
         # 2. Apply exact char-span deletions on past tool messages satisfying
         #    the SWA horizon (`msg_tok_end <= l_reconciled - swa_horizon`).
         kv_edits: dict[int, list[tuple[int, int]]] = request.kv_session_edits or {}
@@ -798,10 +822,10 @@ class SessionKVStore:
 
         # Ensure at least 1 token to prefill (vLLM invariant)
         if not tail_tokens:
-            if l_new == 0:
+            if l_new == 0 or has_mamba:
                 self.free_session(sid, block_pool)
                 return None
-            # Rewind 1 token into tail_tokens (only safe if no compaction)
+            # Rewind 1 token into tail_tokens (only safe if no compaction & no Mamba)
             if evicted_tokens == 0:
                 tail_tokens = [compacted_prefix[-1]]
                 compacted_prefix = compacted_prefix[:-1]
@@ -838,20 +862,87 @@ class SessionKVStore:
         reclaimed_g11 = 0
 
         if evicted_tokens == 0:
-            # Zero-eviction fast path: no GPU compaction needed!
+            # Zero-eviction fast path: no GPU slot compaction needed!
+            # For MambaManager, ensure the live recurrent-state block is private
+            # and unhashed before in-place forward mutation.
+            needed_mamba = 0
+            for gid, mgr in enumerate(managers):
+                if isinstance(mgr, MambaManager):
+                    bs = mgr.block_size
+                    grp_src = src_blocks_by_group[gid]
+                    live_idx = (
+                        (l_new - 1) // bs
+                        if getattr(mgr, "prefix_caching", False)
+                        else 0
+                    )
+                    if live_idx >= len(grp_src) or grp_src[live_idx].is_null:
+                        self.free_session(sid, block_pool)
+                        return None
+                    if grp_src[live_idx].ref_cnt > 1:
+                        needed_mamba += 1
+            if needed_mamba > 0 and block_pool.get_num_free_blocks() < needed_mamba:
+                return "DEFER"
+
             for gid, mgr in enumerate(managers):
                 bs = mgr.block_size
-                n_blks = cdiv(l_new, bs)
                 grp_src = src_blocks_by_group[gid]
-                new_computed_groups.append(list(grp_src[:n_blks]))
-            compact_op = None
+                if isinstance(mgr, MambaManager):
+                    live_idx = (
+                        (l_new - 1) // bs
+                        if getattr(mgr, "prefix_caching", False)
+                        else 0
+                    )
+                    src_blk = grp_src[live_idx]
+                    if src_blk.ref_cnt > 1:
+                        dst_blk = block_pool.get_new_blocks(1)[0]
+                        newly_allocated.append(dst_blk)
+                        dst_grp = ([block_pool.null_block] * live_idx) + [dst_blk]
+                        new_computed_groups.append(dst_grp)
+                        group_ops.append(
+                            {
+                                "group_id": gid,
+                                "block_size": bs,
+                                "cow_copies": [(src_blk.block_id, dst_blk.block_id)],
+                                "src_blocks": [],
+                                "src_offsets": [],
+                                "dst_blocks": [],
+                                "dst_offsets": [],
+                                "is_window_shift": False,
+                                "is_mamba": True,
+                            }
+                        )
+                    else:
+                        if src_blk.block_hash is not None:
+                            blocks_to_unhash.add(src_blk.block_id)
+                        new_computed_groups.append(
+                            ([block_pool.null_block] * live_idx) + [src_blk]
+                        )
+                else:
+                    n_blks = cdiv(l_new, bs)
+                    new_computed_groups.append(list(grp_src[:n_blks]))
+            compact_op = {"group_ops": group_ops} if group_ops else None
+            if compact_op is not None:
+                reclaimed_blocks = old_session_pins + old_ckpt_pins
+                old_session_pins = list(newly_allocated)
+                old_ckpt_pins = []
         else:
             assert first_deleted_pos is not None
             # Pre-check how many fresh blocks we need before allocating any
             needed_fresh = 0
             for gid, mgr in enumerate(managers):
                 bs = mgr.block_size
-                if isinstance(mgr, SlidingWindowManager):
+                if isinstance(mgr, MambaManager):
+                    grp_src = src_blocks_by_group[gid]
+                    src_idx = (
+                        (l_reconciled - 1) // bs
+                        if getattr(mgr, "prefix_caching", False)
+                        else 0
+                    )
+                    if src_idx >= len(grp_src) or grp_src[src_idx].is_null:
+                        self.free_session(sid, block_pool)
+                        return None
+                    needed_fresh += 1
+                elif isinstance(mgr, SlidingWindowManager):
                     num_skipped = mgr.get_num_skipped_tokens(l_new)
                     dst_start_blk = num_skipped // bs
                     dst_end_blk = cdiv(l_new, bs)
@@ -873,7 +964,38 @@ class SessionKVStore:
                 bs = mgr.block_size
                 grp_src = src_blocks_by_group[gid]
 
-                if isinstance(mgr, SlidingWindowManager):
+                if isinstance(mgr, MambaManager):
+                    # Copy live recurrent state block into a fresh private block at
+                    # dst_idx = (l_new - 1) // bs (matching MambaHybridModelState).
+                    src_idx = (
+                        (l_reconciled - 1) // bs
+                        if getattr(mgr, "prefix_caching", False)
+                        else 0
+                    )
+                    dst_idx = (
+                        (l_new - 1) // bs
+                        if getattr(mgr, "prefix_caching", False)
+                        else 0
+                    )
+                    src_blk = grp_src[src_idx]
+                    dst_blk = block_pool.get_new_blocks(1)[0]
+                    newly_allocated.append(dst_blk)
+                    dst_grp = ([block_pool.null_block] * dst_idx) + [dst_blk]
+                    new_computed_groups.append(dst_grp)
+                    group_ops.append(
+                        {
+                            "group_id": gid,
+                            "block_size": bs,
+                            "cow_copies": [(src_blk.block_id, dst_blk.block_id)],
+                            "src_blocks": [],
+                            "src_offsets": [],
+                            "dst_blocks": [],
+                            "dst_offsets": [],
+                            "is_window_shift": False,
+                            "is_mamba": True,
+                        }
+                    )
+                elif isinstance(mgr, SlidingWindowManager):
                     # Allocate fresh private blocks for the new SWA/conv window
                     num_skipped = mgr.get_num_skipped_tokens(l_new)
                     dst_start_blk = num_skipped // bs
@@ -1039,23 +1161,75 @@ class SessionKVStore:
         session: SessionState,
         kv_cache_manager: KVCacheManager,
         l_cached: int,
-    ) -> list[list[KVCacheBlock]] | None:
+    ) -> tuple[list[list[KVCacheBlock]], dict[str, Any] | None, list[KVCacheBlock]] | str | None:
         managers = kv_cache_manager.coordinator.single_type_managers
+        block_pool = kv_cache_manager.block_pool
         if len(session.blocks) != len(managers):
             return None
+        # Pre-check free blocks for MambaManager CoW clones (Mamba mutates its
+        # recurrent state block in-place, so forks MUST clone into a private block).
+        needed_mamba = 0
+        for gid, mgr in enumerate(managers):
+            if isinstance(mgr, MambaManager):
+                bs = mgr.block_size
+                grp_src = session.blocks[gid]
+                live_idx = (
+                    (l_cached - 1) // bs
+                    if getattr(mgr, "prefix_caching", False)
+                    else 0
+                )
+                if live_idx >= len(grp_src) or grp_src[live_idx].is_null:
+                    return None
+                needed_mamba += 1
+        if needed_mamba > 0 and block_pool.get_num_free_blocks() < needed_mamba:
+            return "DEFER"
+
         new_computed_groups: list[list[KVCacheBlock]] = []
+        group_ops: list[dict[str, Any]] = []
+        newly_allocated: list[KVCacheBlock] = []
         for gid, mgr in enumerate(managers):
             bs = mgr.block_size
-            n_blks = cdiv(l_cached, bs)
             grp_src = session.blocks[gid]
-            if len(grp_src) < n_blks:
-                return None
-            sliced = list(grp_src[:n_blks])
-            num_skipped = mgr.get_num_skipped_tokens(l_cached) // bs
-            if any(b.is_null for b in sliced[num_skipped:]):
-                return None
-            new_computed_groups.append(sliced)
-        return new_computed_groups
+            if isinstance(mgr, MambaManager):
+                live_idx = (
+                    (l_cached - 1) // bs
+                    if getattr(mgr, "prefix_caching", False)
+                    else 0
+                )
+                src_blk = grp_src[live_idx]
+                dst_blk = block_pool.get_new_blocks(1)[0]
+                newly_allocated.append(dst_blk)
+                new_computed_groups.append(
+                    ([block_pool.null_block] * live_idx) + [dst_blk]
+                )
+                group_ops.append(
+                    {
+                        "group_id": gid,
+                        "block_size": bs,
+                        "cow_copies": [(src_blk.block_id, dst_blk.block_id)],
+                        "src_blocks": [],
+                        "src_offsets": [],
+                        "dst_blocks": [],
+                        "dst_offsets": [],
+                        "is_window_shift": False,
+                        "is_mamba": True,
+                    }
+                )
+            else:
+                n_blks = cdiv(l_cached, bs)
+                if len(grp_src) < n_blks:
+                    if newly_allocated:
+                        block_pool.free_blocks(newly_allocated)
+                    return None
+                sliced = list(grp_src[:n_blks])
+                num_skipped = mgr.get_num_skipped_tokens(l_cached) // bs
+                if any(b.is_null for b in sliced[num_skipped:]):
+                    if newly_allocated:
+                        block_pool.free_blocks(newly_allocated)
+                    return None
+                new_computed_groups.append(sliced)
+        compact_op = {"group_ops": group_ops} if group_ops else None
+        return new_computed_groups, compact_op, newly_allocated
 
     def prepare_fork_request(
         self,
@@ -1095,11 +1269,15 @@ class SessionKVStore:
                 return None
             if list(request.prompt_token_ids[:l_cached]) != s_live:
                 return None
-            new_computed_groups = self._slice_readonly_fork_blocks(
+            sliced_res = self._slice_readonly_fork_blocks(
                 session, kv_cache_manager, l_cached
             )
-            if new_computed_groups is None:
+            if sliced_res == "DEFER":
+                self.total_fork_defers += 1
+                return "DEFER"
+            if sliced_res is None:
                 return None
+            new_computed_groups, fork_compact_op, fork_newly_alloc = sliced_res
             return PreparedForkTurn(
                 store=self,
                 new_computed_blocks=KVCacheBlocks(tuple(new_computed_groups)),
@@ -1110,6 +1288,8 @@ class SessionKVStore:
                 orig_sp_max_tokens=None,
                 already_stitched=True,
                 disable_apc=True,
+                compact_op=fork_compact_op,
+                newly_allocated_blocks=fork_newly_alloc,
             )
 
         # Case A: first-time admission of a fork request.
@@ -1163,16 +1343,20 @@ class SessionKVStore:
             self.total_fork_fallbacks += 1
             return None
 
-        new_computed_groups = self._slice_readonly_fork_blocks(
+        sliced_res = self._slice_readonly_fork_blocks(
             session, kv_cache_manager, l_cached
         )
-        if new_computed_groups is None:
+        if sliced_res == "DEFER":
+            self.total_fork_defers += 1
+            return "DEFER"
+        if sliced_res is None:
             logger.warning(
                 "KV fork fallback for session %s: incomplete or null blocks in live window",
                 fork_sid,
             )
             self.total_fork_fallbacks += 1
             return None
+        new_computed_groups, fork_compact_op, fork_newly_alloc = sliced_res
 
         orig_prompt = list(request.prompt_token_ids)
         orig_max_tokens = request.max_tokens
@@ -1206,11 +1390,18 @@ class SessionKVStore:
             orig_sp_max_tokens=orig_sp_max_tokens,
             already_stitched=False,
             disable_apc=True,
+            compact_op=fork_compact_op,
+            newly_allocated_blocks=fork_newly_alloc,
         )
 
 
 _EXACT_INV_FREQ_ROPE_CLASSES = frozenset(
-    ("RotaryEmbedding", "RotaryEmbeddingBase", "Gemma4RotaryEmbedding")
+    (
+        "RotaryEmbedding",
+        "RotaryEmbeddingBase",
+        "Gemma4RotaryEmbedding",
+        "MRotaryEmbedding",
+    )
 )
 
 
@@ -1260,6 +1451,7 @@ def _get_rope_inv_freq(rope: Any, device: torch.device) -> torch.Tensor | None:
     """Return cached float32 inv_freq on `device` for exact-frequency RoPE modules."""
     if (
         type(rope).__name__ not in _EXACT_INV_FREQ_ROPE_CLASSES
+        or getattr(rope, "scaling_factor", None) is not None
         or not hasattr(rope, "_compute_inv_freq")
         or not hasattr(rope, "base")
     ):
@@ -1388,24 +1580,30 @@ def execute_kv_compact_ops(
 
             # 1. Whole-block CoW copies (if any)
             cow_copies = gop["cow_copies"]
+            is_mamba = bool(gop.get("is_mamba"))
             if cow_copies:
                 for _, kv in layers:
                     assert kv.ndim == 4, (
                         f"Expected 4D KV cache view [B, H, N, C], got {tuple(kv.shape)}"
                     )
-                    kernel_bs = kv.shape[2]
-                    assert sched_bs % kernel_bs == 0, (
-                        f"scheduler block_size {sched_bs} not divisible by "
-                        f"kernel_block_size {kernel_bs} (shape={tuple(kv.shape)})"
-                    )
-                    ratio = sched_bs // kernel_bs
-                    if ratio == 1:
+                    if is_mamba:
+                        # Mamba/GDN stores 1 state slot per scheduler block ([num_blocks, 1, 1, C]).
                         for src_b, dst_b in cow_copies:
                             kv[dst_b].copy_(kv[src_b])
                     else:
-                        kv_sched = kv.unflatten(0, (-1, ratio))
-                        for src_b, dst_b in cow_copies:
-                            kv_sched[dst_b].copy_(kv_sched[src_b])
+                        kernel_bs = kv.shape[2]
+                        assert sched_bs % kernel_bs == 0, (
+                            f"scheduler block_size {sched_bs} not divisible by "
+                            f"kernel_block_size {kernel_bs} (shape={tuple(kv.shape)})"
+                        )
+                        ratio = sched_bs // kernel_bs
+                        if ratio == 1:
+                            for src_b, dst_b in cow_copies:
+                                kv[dst_b].copy_(kv[src_b])
+                        else:
+                            kv_sched = kv.unflatten(0, (-1, ratio))
+                            for src_b, dst_b in cow_copies:
+                                kv_sched[dst_b].copy_(kv_sched[src_b])
 
             # 2. Slot copies / window shifts
             src_blocks = gop["src_blocks"]

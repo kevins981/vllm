@@ -140,6 +140,16 @@ def maybe_encode_target_lm_head(model) -> bool:
     ):
         logger.warning("lm_head codec: target lm_head not eligible, keeping cuBLAS")
         return False
+    # Never free a weight tensor that is tied/shared with embed_tokens (e.g. Gemma 4).
+    w_ptr = w.data_ptr()
+    if any(
+        p is w or (isinstance(p, torch.Tensor) and p.is_cuda and p.data_ptr() == w_ptr)
+        for m in model.modules()
+        if m is not head
+        for p in m.parameters(recurse=False)
+    ):
+        logger.info("lm_head codec: target lm_head is tied with another module (e.g. embed_tokens), keeping cuBLAS")
+        return False
     n, k = w.shape
     if torch.distributed.is_initialized():
         rank = torch.distributed.get_rank()

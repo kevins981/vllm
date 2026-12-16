@@ -1417,7 +1417,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
             rope_map = getattr(self, "_kv_rotary_emb_by_layer", None)
             if rope_map is None:
-                rope_map = build_kv_rotary_emb_map(self.model, self.kv_caches_by_layer)
+                spec_model = getattr(getattr(self, "speculator", None), "model", None)
+                rope_map = build_kv_rotary_emb_map(
+                    self.model,
+                    self.kv_caches_by_layer,
+                    extra_models=(spec_model,) if spec_model is not None else (),
+                )
                 self._kv_rotary_emb_by_layer = rope_map
 
             execute_kv_compact_ops(

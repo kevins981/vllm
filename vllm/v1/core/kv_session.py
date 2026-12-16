@@ -1408,26 +1408,30 @@ _EXACT_INV_FREQ_ROPE_CLASSES = frozenset(
 def build_kv_rotary_emb_map(
     model: Any,
     kv_caches_by_layer: dict[str, torch.Tensor],
+    extra_models: Sequence[Any] = (),
 ) -> dict[str, Any]:
     """Map each KV-cache attention layer name to its enclosing RotaryEmbedding.
 
-    Walks `model.named_modules()` and matches each `layer_name` in
-    `kv_caches_by_layer` to the deepest ancestor module owning a `rotary_emb`
-    with `cos_sin_cache`, `rotary_dim`, and `head_size`. NoPE models (such as
-    Inkling-2-Mini) have no `rotary_emb` and return `{}` (zero-op).
+    Walks `model.named_modules()` (and any `extra_models`, e.g. MTP draft
+    speculator models) and matches each `layer_name` in `kv_caches_by_layer`
+    to the deepest ancestor module owning a `rotary_emb` with `cos_sin_cache`,
+    `rotary_dim`, and `head_size`. NoPE models (such as Inkling-2-Mini) have
+    no `rotary_emb` and return `{}` (zero-op).
     """
-    if model is None or not hasattr(model, "named_modules"):
+    models = [m for m in (model, *extra_models) if m is not None and hasattr(m, "named_modules")]
+    if not models:
         return {}
     rope_by_prefix: dict[str, Any] = {}
-    for mod_name, mod in model.named_modules():
-        rope = getattr(mod, "rotary_emb", None)
-        if (
-            rope is not None
-            and hasattr(rope, "cos_sin_cache")
-            and hasattr(rope, "rotary_dim")
-            and hasattr(rope, "head_size")
-        ):
-            rope_by_prefix[mod_name] = rope
+    for m in models:
+        for mod_name, mod in m.named_modules():
+            rope = getattr(mod, "rotary_emb", None)
+            if (
+                rope is not None
+                and hasattr(rope, "cos_sin_cache")
+                and hasattr(rope, "rotary_dim")
+                and hasattr(rope, "head_size")
+            ):
+                rope_by_prefix[mod_name] = rope
     if not rope_by_prefix:
         return {}
     out: dict[str, Any] = {}
@@ -1438,6 +1442,17 @@ def build_kv_rotary_emb_map(
             if prefix in rope_by_prefix:
                 out[layer_name] = rope_by_prefix[prefix]
                 break
+        if layer_name not in out and "." in layer_name:
+            # Draft/speculator layer prefixes may include a top-level prefix
+            # (e.g. "mtp.layers.0.self_attn.attn" vs "layers.0.self_attn").
+            for depth in range(len(parts) - 1, 0, -1):
+                for start in range(1, depth):
+                    sub = ".".join(parts[start:depth])
+                    if sub in rope_by_prefix:
+                        out[layer_name] = rope_by_prefix[sub]
+                        break
+                if layer_name in out:
+                    break
     if out:
         logger.info(
             "KV-session compaction RoPE shift-back enabled for %d/%d layers.",

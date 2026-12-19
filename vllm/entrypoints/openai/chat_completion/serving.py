@@ -442,6 +442,8 @@ class OpenAIServingChat(GenerateBaseServing):
                     ]
                 meta_res = None
                 if has_inkling_meta:
+                    if not hasattr(self, "_kv_session_inkling_cache"):
+                        self._kv_session_inkling_cache: dict[str, dict[str, Any]] = {}
                     meta_params = ChatParams(
                         chat_template_kwargs=eff_kwargs,
                         tool_choice=request.tool_choice,
@@ -451,11 +453,25 @@ class OpenAIServingChat(GenerateBaseServing):
                             else bool(request.parallel_tool_calls)
                         ),
                     )
-                    meta_res = self.renderer.render_inkling2_meta(
+                    ink_res = await asyncio.to_thread(
+                        self.renderer.render_inkling2_meta,
                         request.messages,
                         meta_params,
                         need_offsets_for=need_offsets_for,
+                        prev_cache=self._kv_session_inkling_cache.get(kv_sid),
+                        return_cache=True,
                     )
+                    if ink_res is not None:
+                        meta_ids, msg_meta, new_ink_cache = ink_res
+                        if (
+                            kv_sid not in self._kv_session_inkling_cache
+                            and len(self._kv_session_inkling_cache) >= 64
+                        ):
+                            self._kv_session_inkling_cache.pop(
+                                next(iter(self._kv_session_inkling_cache))
+                            )
+                        self._kv_session_inkling_cache[kv_sid] = new_ink_cache
+                        meta_res = (meta_ids, msg_meta)
                 elif has_hf_meta:
                     eff_kwargs.setdefault(
                         "add_generation_prompt", request.add_generation_prompt

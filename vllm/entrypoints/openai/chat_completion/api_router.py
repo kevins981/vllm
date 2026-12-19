@@ -95,11 +95,18 @@ async def kv_session_free(raw_request: Request):
     session_id = body.get("session_id")
     free_all = bool(body.get("all", False))
     handler = chat(raw_request)
-    if handler is not None and hasattr(handler, "_kv_session_seen_tools"):
-        if free_all:
-            handler._kv_session_seen_tools.clear()
-        elif session_id:
-            handler._kv_session_seen_tools.pop(str(session_id), None)
+    if handler is not None:
+        for attr in (
+            "_kv_session_seen_tools",
+            "_kv_session_hf_cache",
+            "_kv_session_inkling_cache",
+        ):
+            cache_dict = getattr(handler, attr, None)
+            if cache_dict is not None:
+                if free_all:
+                    cache_dict.clear()
+                elif session_id:
+                    cache_dict.pop(str(session_id), None)
     engine = raw_request.app.state.engine_client
     res = await engine.kv_session_free(
         session_id=str(session_id) if session_id else None, free_all=free_all

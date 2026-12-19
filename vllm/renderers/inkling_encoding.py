@@ -609,9 +609,15 @@ def render_inkling2_messages_with_meta(
     parallel_tool_calls: bool = True,
     reasoning_effort: float = DEFAULT_REASONING_EFFORT,
     continue_final_message: bool = False,
-) -> tuple[list[int], dict[str, Any]]:
+    prev_cache: dict[str, Any] | None = None,
+    return_cache: bool = False,
+) -> tuple[list[int], dict[str, Any]] | tuple[list[int], dict[str, Any], dict[str, Any]]:
     """Render Inkling2 messages and also return per-message token slices and
     optional birth character offset mappings for `role == 'tool'` messages.
+
+    When `prev_cache` is supplied, unchanged messages reuse their cached token
+    slices in O(1) without re-tokenizing the full history (including across
+    in-place tool-output compactions).
     """
     messages = list(messages)
     assistant_prefix = None
@@ -630,15 +636,20 @@ def render_inkling2_messages_with_meta(
             if _as_mapping(_as_mapping(tool).get("function", {})).get("name")
             == choice.name
         ]
-    if declared_tools:
-        _append_message(
-            input_ids,
-            tokenizer,
-            "system",
-            "xml",
-            _inkling2_tool_declare_json(declared_tools),
-            author_name="tool_declare",
-        )
+    tool_decl_json = _inkling2_tool_declare_json(declared_tools) if declared_tools else None
+    if tool_decl_json is not None:
+        if prev_cache is not None and prev_cache.get("tool_decl_json") == tool_decl_json:
+            input_ids.extend(prev_cache["tool_decl_ids"])
+        else:
+            _append_message(
+                input_ids,
+                tokenizer,
+                "system",
+                "xml",
+                tool_decl_json,
+                author_name="tool_declare",
+            )
+    tool_decl_ids = list(input_ids)
 
     effort_text: str | None = _inkling2_effort_text(reasoning_effort)
     instruction = (
@@ -652,13 +663,19 @@ def render_inkling2_messages_with_meta(
         else:
             effort_text = f"{effort_text}\n\n{instruction}"
 
+    prev_msg_keys = prev_cache.get("msg_keys") if prev_cache is not None else None
+    prev_msg_ids = prev_cache.get("msg_ids") if prev_cache is not None else None
+    new_msg_keys: list[Any] = []
+    new_msg_ids: list[list[int]] = []
+
     tool_call_id_to_name: dict[str, str] = {}
     msgs_meta: list[dict[str, Any]] = []
     for msg_idx, message in enumerate(messages):
         role = _expect_role(message)
         msg_start = len(input_ids)
+        effort_here: str | None = None
         if effort_text is not None and role not in {"system", "developer"}:
-            _append_message(input_ids, tokenizer, "system", "text", effort_text)
+            effort_here = effort_text
             effort_text = None
 
         author_name = None
@@ -680,44 +697,61 @@ def render_inkling2_messages_with_meta(
             and len(blocks) == 1
             and blocks[0][0] == "text"
         )
+        msg_key = (role, author_name, effort_here, tuple(blocks))
         char_spans: list[list[int] | None] | None = None
-        if want_offsets:
-            # Effort block (if emitted above) has None spans
-            char_spans = [None] * (len(input_ids) - msg_start)
-            kind, text, block_author = blocks[0]
-            eff_author = block_author or author_name
-            input_ids.append(tokenizer.encode_special(ROLE_MESSAGE_TOKENS[role]))
-            char_spans.append(None)
-            if eff_author:
-                auth_ids = tokenizer.encode_text(eff_author)
-                input_ids.extend(auth_ids)
-                char_spans.extend([None] * len(auth_ids))
-            input_ids.append(tokenizer.encode_special(_CONTENT_KIND_TOKENS[kind]))
-            char_spans.append(None)
-            enc = hf_tokenizer(
-                text,
-                add_special_tokens=False,
-                return_offsets_mapping=True,
-                split_special_tokens=True,
-            )
-            text_ids = enc["input_ids"]
-            offsets = enc["offset_mapping"]
-            input_ids.extend(text_ids)
-            char_spans.extend([int(c0), int(c1)] for c0, c1 in offsets)
-            input_ids.append(tokenizer.encode_special(END_MESSAGE))
-            char_spans.append(None)
+        if (
+            not want_offsets
+            and prev_msg_keys is not None
+            and prev_msg_ids is not None
+            and msg_idx < len(prev_msg_keys)
+            and prev_msg_keys[msg_idx] == msg_key
+        ):
+            cached_slice = prev_msg_ids[msg_idx]
+            input_ids.extend(cached_slice)
+            new_msg_keys.append(msg_key)
+            new_msg_ids.append(cached_slice)
         else:
-            for kind, text, block_author in blocks:
-                _append_message(
-                    input_ids,
-                    tokenizer,
-                    role,
-                    kind,
+            if effort_here is not None:
+                _append_message(input_ids, tokenizer, "system", "text", effort_here)
+            if want_offsets:
+                # Effort block (if emitted above) has None spans
+                char_spans = [None] * (len(input_ids) - msg_start)
+                kind, text, block_author = blocks[0]
+                eff_author = block_author or author_name
+                input_ids.append(tokenizer.encode_special(ROLE_MESSAGE_TOKENS[role]))
+                char_spans.append(None)
+                if eff_author:
+                    auth_ids = tokenizer.encode_text(eff_author)
+                    input_ids.extend(auth_ids)
+                    char_spans.extend([None] * len(auth_ids))
+                input_ids.append(tokenizer.encode_special(_CONTENT_KIND_TOKENS[kind]))
+                char_spans.append(None)
+                enc = hf_tokenizer(
                     text,
-                    author_name=block_author or author_name,
+                    add_special_tokens=False,
+                    return_offsets_mapping=True,
+                    split_special_tokens=True,
                 )
-        if role == "assistant" and blocks:
-            input_ids.append(tokenizer.encode_special(CONTENT_MODEL_END_SAMPLING))
+                text_ids = enc["input_ids"]
+                offsets = enc["offset_mapping"]
+                input_ids.extend(text_ids)
+                char_spans.extend([int(c0), int(c1)] for c0, c1 in offsets)
+                input_ids.append(tokenizer.encode_special(END_MESSAGE))
+                char_spans.append(None)
+            else:
+                for kind, text, block_author in blocks:
+                    _append_message(
+                        input_ids,
+                        tokenizer,
+                        role,
+                        kind,
+                        text,
+                        author_name=block_author or author_name,
+                    )
+            if role == "assistant" and blocks:
+                input_ids.append(tokenizer.encode_special(CONTENT_MODEL_END_SAMPLING))
+            new_msg_keys.append(msg_key)
+            new_msg_ids.append(input_ids[msg_start:])
 
         msg_end = len(input_ids)
         entry_meta: dict[str, Any] = {
@@ -738,6 +772,14 @@ def render_inkling2_messages_with_meta(
         input_ids.append(tokenizer.encode_special(MESSAGE_MODEL))
         input_ids.append(tokenizer.encode_special(CONTENT_TEXT))
         input_ids.extend(tokenizer.encode_text(assistant_prefix))
+    if return_cache:
+        new_cache = {
+            "tool_decl_json": tool_decl_json,
+            "tool_decl_ids": tool_decl_ids,
+            "msg_keys": new_msg_keys,
+            "msg_ids": new_msg_ids,
+        }
+        return input_ids, {"messages": msgs_meta}, new_cache
     return input_ids, {"messages": msgs_meta}
 
 

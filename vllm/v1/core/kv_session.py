@@ -912,14 +912,14 @@ class SessionKVStore:
         swa_horizon = max(SWA_HORIZON, swa_horizon)
         horizon_limit = l_reconciled - swa_horizon
 
-        updated_prev_msgs = [e.clone() for e in session.messages]
-        # Track surviving global token positions in [0 .. l_reconciled)
-        surviving_positions: list[int] = list(range(len(session.prefix_tokens)))
+        updated_prev_msgs: list[SessionMessageEntry] = []
+        # Lazily construct surviving_positions only if at least 1 token is evicted
+        surviving_positions: list[int] | None = None
         cur_pos = len(session.prefix_tokens)
         first_deleted_pos: int | None = None
         evicted_tokens = 0
 
-        for entry in updated_prev_msgs:
+        for entry in session.messages:
             n_tok = len(entry.tokens)
             msg_start = cur_pos
             msg_end = cur_pos + n_tok
@@ -934,28 +934,50 @@ class SessionKVStore:
             ):
                 new_toks: list[int] = []
                 new_spans: list[tuple[int, int] | None] = []
+                kept_rel: list[int] = []
+                msg_evicted = 0
                 for k, (tid, cspan) in enumerate(
                     zip(entry.tokens, entry.char_spans)
                 ):
                     if _token_is_deleted(cspan, del_spans):
                         if first_deleted_pos is None:
                             first_deleted_pos = msg_start + k
-                        evicted_tokens += 1
+                        msg_evicted += 1
                     else:
                         new_toks.append(tid)
                         new_spans.append(cspan)
-                        surviving_positions.append(msg_start + k)
-                entry.tokens = new_toks
-                entry.char_spans = new_spans
+                        kept_rel.append(msg_start + k)
+                if msg_evicted > 0:
+                    if surviving_positions is None:
+                        surviving_positions = list(range(msg_start))
+                    surviving_positions.extend(kept_rel)
+                    evicted_tokens += msg_evicted
+                    updated_prev_msgs.append(
+                        SessionMessageEntry(
+                            msg_idx=entry.msg_idx,
+                            role=entry.role,
+                            tokens=new_toks,
+                            char_spans=new_spans,
+                        )
+                    )
+                else:
+                    if surviving_positions is not None:
+                        surviving_positions.extend(range(msg_start, msg_end))
+                    updated_prev_msgs.append(entry)
             else:
-                surviving_positions.extend(range(msg_start, msg_end))
+                if surviving_positions is not None:
+                    surviving_positions.extend(range(msg_start, msg_end))
+                updated_prev_msgs.append(entry)
 
         # Keep all reconciled generated tokens [prefill_len .. l_reconciled) intact
-        if l_reconciled > cur_pos:
-            surviving_positions.extend(range(cur_pos, l_reconciled))
-
-        l_new = len(surviving_positions)
-        assert l_new == l_reconciled - evicted_tokens
+        if surviving_positions is not None:
+            if l_reconciled > cur_pos:
+                surviving_positions.extend(range(cur_pos, l_reconciled))
+            l_new = len(surviving_positions)
+            assert l_new == l_reconciled - evicted_tokens
+        else:
+            l_new = l_reconciled
+            assert evicted_tokens == 0
 
         # Build compacted prompt token sequence: S_compacted + tail_tokens
         compacted_prefix: list[int] = list(session.prefix_tokens)
@@ -982,7 +1004,8 @@ class SessionKVStore:
             if evicted_tokens == 0:
                 tail_tokens = [compacted_prefix[-1]]
                 compacted_prefix = compacted_prefix[:-1]
-                surviving_positions.pop()
+                if surviving_positions is not None:
+                    surviving_positions.pop()
                 l_new -= 1
                 l_reconciled -= 1
             else:

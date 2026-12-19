@@ -14,6 +14,7 @@ input-processing library (mistral-common style) later.
 """
 
 import contextlib
+from typing import Any
 
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
@@ -253,7 +254,9 @@ class InklingRenderer(BaseRenderer[HfTokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
         need_offsets_for: set[int] | None = None,
-    ) -> tuple[list[int], dict] | None:
+        prev_cache: dict[str, Any] | None = None,
+        return_cache: bool = False,
+    ) -> tuple[list[int], dict] | tuple[list[int], dict, dict] | None:
         """Render Inkling2 messages with per-message slices & birth tool char offsets."""
         if not self._is_inkling2:
             return None
@@ -273,4 +276,6 @@ class InklingRenderer(BaseRenderer[HfTokenizer]):
                 kwargs.get("reasoning_effort")
             ),
             continue_final_message=bool(kwargs.get("continue_final_message")),
+            prev_cache=prev_cache,
+            return_cache=return_cache,
         )

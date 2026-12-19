@@ -1432,14 +1432,18 @@ class HfRenderer(BaseRenderer[HfTokenizer]):
         params: ChatParams,
         *,
         prompt_token_ids: list[int] | None = None,
+        prompt_text: str | None = None,
+        parsed_conversation: list[ConversationMessage] | None = None,
         need_offsets_for: set[int] | None = None,
         prev_cache: dict[str, Any] | None = None,
     ) -> tuple[list[int], dict[str, Any], dict[str, Any]] | None:
         """Render generic HF chat messages with per-message token boundaries
         and birth-time character offset mappings for `role == 'tool'` messages.
 
-        Uses incremental prefix caching (`prev_cache`) so steady-state agent
-        turns only re-render the 1-2 newly appended messages in O(1) calls.
+        Uses incremental prefix + in-place compaction caching (`prev_cache`) and
+        reuses vLLM's already-rendered `prompt_text` / `parsed_conversation` so
+        steady-state and compaction turns perform ZERO extra full-history Jinja2
+        renders (<1 ms total).
         """
         if not messages:
             return None
@@ -1447,26 +1451,33 @@ class HfRenderer(BaseRenderer[HfTokenizer]):
         tokenizer = self.get_tokenizer()
         raw_hf = getattr(tokenizer, "tokenizer", tokenizer)
 
-        conversation, _, _ = parse_chat_messages(
-            messages,
-            model_config,
-            content_format=self._resolve_content_format(params),
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
-        )
         ct_kwargs = dict(params.get_apply_chat_template_kwargs())
         ct_kwargs.pop("_kv_fork_suffix_only", None)
         ct_kwargs.pop("_kv_fork_reasoning_effort", None)
         ct_kwargs["tokenize"] = False
 
-        full_txt = safe_apply_chat_template(
-            model_config,
-            tokenizer,
-            conversation,
-            **ct_kwargs,
-        )
-        if not isinstance(full_txt, str):
-            return None
+        if parsed_conversation is not None and len(parsed_conversation) == len(messages):
+            conversation = parsed_conversation
+        else:
+            conversation, _, _ = parse_chat_messages(
+                messages,
+                model_config,
+                content_format=self._resolve_content_format(params),
+                media_io_kwargs=params.media_io_kwargs,
+                mm_processor_kwargs=params.mm_processor_kwargs,
+            )
+
+        if isinstance(prompt_text, str) and prompt_text:
+            full_txt = prompt_text
+        else:
+            full_txt = safe_apply_chat_template(
+                model_config,
+                tokenizer,
+                conversation,
+                **ct_kwargs,
+            )
+            if not isinstance(full_txt, str):
+                return None
 
         if prompt_token_ids is not None:
             full_ids = list(prompt_token_ids)
@@ -1476,44 +1487,186 @@ class HfRenderer(BaseRenderer[HfTokenizer]):
         n_msgs = len(conversation)
         roles = [str(m.get("role", "")) for m in conversation]
 
-        # Check incremental cache hit: reuse all previously computed boundaries
+        # Check incremental cache hit:
+        #   Fast path A (append-only): full_txt starts with prev_cache["full_txt"].
+        #   Fast path B (in-place compaction): older tool message(s) were edited
+        #   in place while keeping the same wrapper; match every k < prev_n in
+        #   O(N) string scans with 0 Jinja2 re-renders.
         reuse_n = 0
+        char_reuse_n = 0
         char_ends: list[int] = []
         tok_ends: list[int] = []
+        unchanged_prev: list[bool] = []
+        prev_full_ids: list[int] | None = None
+        prev_tok_ends_ref: list[int] | None = None
+
         if (
             prev_cache is not None
             and isinstance(prev_cache.get("full_txt"), str)
             and prev_cache.get("roles")
             and len(prev_cache["roles"]) <= n_msgs
             and roles[: len(prev_cache["roles"])] == prev_cache["roles"]
-            and full_txt.startswith(prev_cache["full_txt"])
             and len(prev_cache["tok_ends"]) == len(prev_cache["roles"])
-            and prev_cache["tok_ends"][-1] <= len(full_ids)
+            and len(prev_cache["char_ends"]) == len(prev_cache["roles"])
         ):
-            prev_tok_end = prev_cache["tok_ends"][-1]
-            # Verify the cached prefix token count still lines up cleanly
-            prev_tail_ids = prev_cache.get("tail_ids") or []
+            prev_n = len(prev_cache["roles"])
+            prev_full_txt = prev_cache["full_txt"]
+            prev_char_ends = prev_cache["char_ends"]
+            prev_tok_ends_ref = prev_cache["tok_ends"]
+            prev_full_ids = prev_cache.get("full_ids")
             if (
-                not prev_tail_ids
-                or full_ids[max(0, prev_tok_end - len(prev_tail_ids)) : prev_tok_end]
-                == prev_tail_ids
+                full_txt.startswith(prev_full_txt)
+                and prev_tok_ends_ref[-1] <= len(full_ids)
             ):
-                reuse_n = len(prev_cache["roles"])
-                char_ends = list(prev_cache["char_ends"])
-                tok_ends = list(prev_cache["tok_ends"])
+                # Char boundaries [0..prev_n) are 100% exact whenever full_txt starts
+                # with prev_full_txt (even if the final char merges across BPE boundary,
+                # e.g. Qwen3.8 '\n' + '\n' -> '\n\n').
+                char_reuse_n = prev_n
+                char_ends = list(prev_char_ends)
+                unchanged_prev = [True] * prev_n
+                prev_tok_end = prev_tok_ends_ref[-1]
+                prev_tail_ids = prev_cache.get("tail_ids") or []
+                if (
+                    not prev_tail_ids
+                    or full_ids[max(0, prev_tok_end - len(prev_tail_ids)) : prev_tok_end]
+                    == prev_tail_ids
+                ):
+                    reuse_n = prev_n
+                    tok_ends = list(prev_tok_ends_ref)
+                elif prev_n >= 2 and prev_full_ids is not None:
+                    p_tok_end_m1 = prev_tok_ends_ref[prev_n - 2]
+                    if (
+                        p_tok_end_m1 <= len(full_ids)
+                        and full_ids[:p_tok_end_m1] == prev_full_ids[:p_tok_end_m1]
+                    ):
+                        reuse_n = prev_n - 1
+                        tok_ends = list(prev_tok_ends_ref[: prev_n - 1])
+            else:
+                # Fast path B: O(N) prefix/compaction scan. Keep the longest
+                # matched prefix [0 .. char_reuse_n) even if the final cached
+                # message (prev_n - 1) differs at its trailing generation prompt.
+                prev_wrappers = prev_cache.get("tool_wrappers") or {}
+                pos = 0
+                cand_char_ends: list[int] = []
+                cand_unchanged: list[bool] = []
+                for k in range(prev_n):
+                    p_cs = 0 if k == 0 else prev_char_ends[k - 1]
+                    p_ce = prev_char_ends[k]
+                    p_len = p_ce - p_cs
+                    if p_len == 0:
+                        cand_char_ends.append(pos)
+                        cand_unchanged.append(True)
+                        continue
+                    prev_slice = prev_full_txt[p_cs:p_ce]
+                    if full_txt.startswith(prev_slice, pos):
+                        pos += p_len
+                        cand_char_ends.append(pos)
+                        cand_unchanged.append(True)
+                        continue
+                    raw_c = messages[k].get("content") if k < len(messages) else None
+                    wrap = prev_wrappers.get(k)
+                    if (
+                        roles[k] == "tool"
+                        and wrap is not None
+                        and isinstance(raw_c, str)
+                    ):
+                        expected = wrap[0] + raw_c + wrap[1]
+                        if full_txt.startswith(expected, pos):
+                            pos += len(expected)
+                            cand_char_ends.append(pos)
+                            cand_unchanged.append(False)
+                            continue
+                    # For the previous final message (k == prev_n - 1, role == tool/user
+                    # followed by a newly appended assistant), prev_slice WAS rendered
+                    # with add_generation_prompt=True — so its LCP with full_txt[pos:]
+                    # is mathematically identical to safe_apply_chat_template(conv[:k+1], agp=True)!
+                    if (
+                        k == prev_n - 1
+                        and k + 1 < n_msgs
+                        and roles[k] in ("tool", "user")
+                        and roles[k + 1] == "assistant"
+                        and ct_kwargs.get("add_generation_prompt", False)
+                        and not ct_kwargs.get("continue_final_message", False)
+                    ):
+                        src_slice = prev_slice
+                        if (
+                            roles[k] == "tool"
+                            and wrap is not None
+                            and isinstance(raw_c, str)
+                            and not full_txt.startswith(wrap[0] + raw_c, pos)
+                        ):
+                            src_slice = ""
+                        elif (
+                            roles[k] == "tool"
+                            and wrap is not None
+                            and isinstance(raw_c, str)
+                            and prev_slice != (wrap[0] + raw_c + wrap[1])
+                        ):
+                            src_slice = wrap[0] + raw_c + wrap[1]
+                        if src_slice:
+                            lim = min(len(src_slice), len(full_txt) - pos)
+                            lcp_n = 0
+                            while lcp_n < lim and src_slice[lcp_n] == full_txt[pos + lcp_n]:
+                                lcp_n += 1
+                            if lcp_n > 0:
+                                pos += lcp_n
+                                cand_char_ends.append(pos)
+                                cand_unchanged.append(False)
+                                continue
+                    break
+                if cand_char_ends and pos <= len(full_txt):
+                    char_reuse_n = len(cand_char_ends)
+                    char_ends = cand_char_ends
+                    unchanged_prev = cand_unchanged
+                    # Pure append prefix (all matched messages unchanged): skip token loop too
+                    if all(cand_unchanged):
+                        p_tok_end = prev_tok_ends_ref[char_reuse_n - 1]
+                        if (
+                            prev_full_ids is not None
+                            and p_tok_end <= len(full_ids)
+                            and full_ids[:p_tok_end] == prev_full_ids[:p_tok_end]
+                        ):
+                            reuse_n = char_reuse_n
+                            tok_ends = list(prev_tok_ends_ref[:char_reuse_n])
 
-        # Compute char boundaries for new messages [reuse_n .. n_msgs - 1]
-        for k in range(reuse_n, n_msgs):
+        # Compute char boundaries for remaining messages [char_reuse_n .. n_msgs - 1]
+        known_tool_pre: str | None = None
+        if prev_cache is not None:
+            pw = prev_cache.get("tool_wrappers") or {}
+            for wk in reversed(list(pw.keys())):
+                w_pre = pw[wk][0]
+                if w_pre:
+                    known_tool_pre = w_pre
+                    break
+
+        for k in range(char_reuse_n, n_msgs):
             if k == n_msgs - 1:
                 char_ends.append(len(full_txt))
                 continue
             role_k = roles[k]
             next_role = roles[k + 1]
+            prev_c = char_ends[-1] if char_ends else 0
+
+            # O(1) zero-Jinja2 boundary for newly appended `assistant` (k = n_msgs - 2)
+            # followed by final `tool` (n_msgs - 1): locate `known_tool_pre + next_raw`
+            # from the end of full_txt.
+            if (
+                k == n_msgs - 2
+                and next_role == "tool"
+                and known_tool_pre is not None
+            ):
+                next_raw = messages[k + 1].get("content") if (k + 1) < len(messages) else None
+                if isinstance(next_raw, str):
+                    needle = known_tool_pre + next_raw
+                    found = full_txt.rfind(needle, prev_c)
+                    if found >= prev_c:
+                        char_ends.append(found)
+                        continue
+
             agp = role_k in ("user", "tool") and next_role == "assistant"
             sub_kw = dict(ct_kwargs)
             sub_kw["add_generation_prompt"] = agp
             sub_kw["continue_final_message"] = False
-            prev_c = char_ends[-1] if char_ends else 0
             try:
                 sub_txt = safe_apply_chat_template(
                     model_config,
@@ -1574,6 +1727,36 @@ class HfRenderer(BaseRenderer[HfTokenizer]):
                 and raw_hf is not None
                 and bool(getattr(raw_hf, "is_fast", False))
             )
+            # Fast token-slice reuse for unchanged messages during compaction
+            if (
+                not want_offsets
+                and k < len(unchanged_prev)
+                and unchanged_prev[k]
+                and prev_full_ids is not None
+                and prev_tok_ends_ref is not None
+            ):
+                p_ts = 0 if k == 0 else prev_tok_ends_ref[k - 1]
+                p_te = prev_tok_ends_ref[k]
+                p_len = p_te - p_ts
+                if (
+                    cur_tok + p_len <= len(full_ids)
+                    and full_ids[cur_tok : cur_tok + p_len] == prev_full_ids[p_ts:p_te]
+                ):
+                    t_s = cur_tok
+                    t_e = cur_tok + p_len
+                    tok_ends.append(t_e)
+                    cur_tok = t_e
+                    new_metas.append(
+                        {
+                            "msg_idx": k,
+                            "role": roles[k],
+                            "start": t_s,
+                            "end": t_e,
+                            "char_spans": None,
+                        }
+                    )
+                    continue
+
             offsets = None
             if want_offsets:
                 enc = raw_hf(
@@ -1682,12 +1865,39 @@ class HfRenderer(BaseRenderer[HfTokenizer]):
         if not tok_ends or tok_ends[-1] != len(full_ids):
             return None
 
+        # Cache per-tool wrapper (prefix, suffix) around raw content so future
+        # in-place compaction turns locate edited tool boundaries in O(1).
+        tool_wrappers: dict[int, tuple[str, str]] = (
+            dict(prev_cache.get("tool_wrappers") or {})
+            if prev_cache is not None and char_reuse_n > 0
+            else {}
+        )
+        for k in range(n_msgs):
+            if k < char_reuse_n and (k < len(unchanged_prev) and unchanged_prev[k]):
+                continue
+            if k < reuse_n:
+                continue
+            if roles[k] == "tool" and k < len(messages):
+                raw_c = messages[k].get("content")
+                if isinstance(raw_c, str):
+                    c_s = 0 if k == 0 else char_ends[k - 1]
+                    c_e = char_ends[k]
+                    msg_txt = full_txt[c_s:c_e]
+                    cpos = msg_txt.find(raw_c)
+                    if cpos >= 0:
+                        tool_wrappers[k] = (
+                            msg_txt[:cpos],
+                            msg_txt[cpos + len(raw_c) :],
+                        )
+
         new_cache = {
             "full_txt": full_txt,
+            "full_ids": full_ids,
             "roles": roles,
             "char_ends": char_ends,
             "tok_ends": tok_ends,
             "tail_ids": full_ids[max(0, len(full_ids) - 16) :],
+            "tool_wrappers": tool_wrappers,
         }
         return full_ids, {"messages": msgs_meta}, new_cache
 

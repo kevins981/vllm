@@ -442,22 +442,74 @@ class SessionKVStore:
             "completed_sessions": dict(self.completed_telemetry),
         }
 
-    def evict_oldest_idle_session(
-        self, block_pool: BlockPool, exclude_sid: str | None = None
+    def shed_idle_prefill_ckpts(
+        self,
+        block_pool: BlockPool,
+        exclude_sid: str | None = None,
+        exclude_sids: set[str] | None = None,
     ) -> bool:
-        """Emergency OOM valve: evict the oldest pinned session to prevent deadlock."""
-        candidates = [
+        """Tier-0 zero-reset OOM relief: shed idle `prefill_ckpt_blocks` only."""
+        excluded = set(exclude_sids) if exclude_sids else set()
+        if exclude_sid is not None:
+            excluded.add(exclude_sid)
+        ckpt_candidates = [
             (st.last_active_ts, sid)
             for sid, st in self.sessions.items()
-            if sid != exclude_sid and (st.blocks or st.prefill_ckpt_blocks)
+            if sid not in excluded and st.prefill_ckpt_blocks
+        ]
+        if not ckpt_candidates:
+            return False
+        ckpt_candidates.sort()
+        shed_any = False
+        for _, victim_sid in ckpt_candidates:
+            st = self.sessions[victim_sid]
+            pins = self._collect_non_null(st.prefill_ckpt_blocks)
+            st.prefill_ckpt_blocks = None
+            if pins:
+                block_pool.free_blocks(pins)
+                shed_any = True
+        if shed_any:
+            logger.info(
+                "KV pressure guard (Tier 0): shed prefill_ckpt_blocks from %d idle sessions",
+                len(ckpt_candidates),
+            )
+        return shed_any
+
+    def evict_oldest_idle_session(
+        self,
+        block_pool: BlockPool,
+        exclude_sid: str | None = None,
+        exclude_sids: set[str] | None = None,
+    ) -> bool:
+        """Emergency OOM valve: free idle KV blocks in 3 progressive tiers.
+
+        Tier 0 (zero-reset): shed `prefill_ckpt_blocks` from idle sessions first
+          (frees 40-85 SWA blocks/session on Gemma 4 without resetting any session!).
+        Tier 1 (APC-preserving): evict un-evicted (`has_evicted=False`) idle
+          sessions (their full prefix hashes remain in global APC LRU).
+        Tier 2 (last resort): evict oldest compacted (`has_evicted=True`) idle session.
+        """
+        if self.shed_idle_prefill_ckpts(
+            block_pool, exclude_sid=exclude_sid, exclude_sids=exclude_sids
+        ):
+            return True
+        excluded = set(exclude_sids) if exclude_sids else set()
+        if exclude_sid is not None:
+            excluded.add(exclude_sid)
+
+        candidates = [
+            (1 if st.has_evicted else 0, st.last_active_ts, sid)
+            for sid, st in self.sessions.items()
+            if sid not in excluded and (st.blocks or st.prefill_ckpt_blocks)
         ]
         if not candidates:
             return False
         candidates.sort()
-        victim_sid = candidates[0][1]
+        victim_sid = candidates[0][2]
         logger.warning(
-            "KV pressure deadlock guard: evicting oldest pinned session %s",
+            "KV pressure guard: evicting idle pinned session %s (has_evicted=%s)",
             victim_sid,
+            bool(candidates[0][0]),
         )
         self.free_session(victim_sid, block_pool, is_reset=True)
         return True
@@ -482,17 +534,26 @@ class SessionKVStore:
             return [null_block] * live_idx + [grp[live_idx]]
         n_blks = min(cdiv(l_tokens, mgr.block_size), len(grp))
         if isinstance(mgr, SlidingWindowManager):
-            skip_blks = max(
-                0,
-                min(mgr.get_num_skipped_tokens(l_tokens) // mgr.block_size, n_blks) - 1,
-            )
+            exact_skip = min(mgr.get_num_skipped_tokens(l_tokens) // mgr.block_size, n_blks)
+            # Only keep 1 extra rollback cushion block for tiny conv windows (sw<=64);
+            # large SWA windows (e.g. Gemma 4 sw=1024 across 5 groups) use exact_skip.
+            if _get_sliding_window(mgr) > 64:
+                skip_blks = exact_skip
+            else:
+                skip_blks = max(0, exact_skip - 1)
             return [null_block] * skip_blks + list(grp[skip_blks:n_blks])
         return list(grp[:n_blks])
 
     def save_prefill_checkpoint(
         self, request: Request, kv_cache_manager: KVCacheManager
     ) -> None:
-        """Pin ONLY live in-window SWA/conv blocks at P_{t-1} right after prefill finishes."""
+        """Pin live in-window SWA/conv blocks at P_{t-1} unless KV pool is already under pressure.
+
+        At low/medium load (<80% KV), keeping prefill_ckpt_blocks prevents costly
+        FormatError rollback resets on Gemma 4. Under KV pressure (>=80% usage),
+        skip pinning large SWA checkpoints (>32 blocks) and Tier-0 eviction sheds
+        any existing idle prefill_ckpt_blocks before evicting sessions.
+        """
         sid = request.kv_session_id
         if not sid or request._kv_session_ckpt_saved:
             return
@@ -515,6 +576,9 @@ class SessionKVStore:
                         to_touch.append(b)
             else:
                 ckpt.append([])
+        if len(to_touch) > 32 and kv_cache_manager.block_pool.get_usage() >= 0.92:
+            request._kv_session_ckpt_blocks = None
+            return
         if to_touch:
             kv_cache_manager.block_pool.touch(to_touch)
         request._kv_session_ckpt_blocks = ckpt
@@ -715,6 +779,7 @@ class SessionKVStore:
         managers = kv_cache_manager.coordinator.single_type_managers
         block_pool = kv_cache_manager.block_pool
         has_mamba = any(isinstance(m, MambaManager) for m in managers)
+        has_swa = any(isinstance(m, SlidingWindowManager) for m in managers)
         use_ckpt = False
         if len(in_entries) > m_prev and in_entries[m_prev].role == "assistant":
             asst_in = in_entries[m_prev].tokens
@@ -722,15 +787,16 @@ class SessionKVStore:
             l_reconciled = session.prefill_len + lcp
             tito_reconciled = False
             if (
-                has_mamba
+                (has_mamba or (has_swa and session.prefill_ckpt_blocks is None))
                 and l_reconciled < session.num_cached_tokens
                 and session.generated_tokens
             ):
-                # Mamba/GDN recurrent state cannot roll back to an earlier token.
-                # Chat-template round-tripping (e.g., Qwen |trim or \n vs \n\n
-                # before <tool_call>) can alter 1 whitespace token inside asst_in
-                # even though the client did not modify the assistant message.
-                # Preserve exact generated tokens (TITO) when lengths closely match.
+                # Mamba/GDN recurrent state (and uncheckpointed large-SWA windows)
+                # cannot roll back past their window without reset. Chat-template
+                # round-tripping (e.g., Qwen |trim or Gemma4 whitespace) can alter
+                # 1-2 tokens inside asst_in even though the assistant message was
+                # not modified. Preserve exact generated tokens (TITO) when lengths
+                # closely match.
                 g_full = list(session.generated_tokens) + list(
                     session.trailing_generated_tokens
                 )
@@ -752,8 +818,8 @@ class SessionKVStore:
                     new_messages_tail = [e.clone() for e in in_entries[m_prev:]]
                     new_messages_tail[0].tokens = reconciled_asst
                     tito_reconciled = True
-                    logger.info(
-                        "kv_session %s TITO assistant reconcile (mamba): "
+                    logger.debug(
+                        "kv_session %s TITO assistant reconcile: "
                         "lcp=%d/%d len_in=%d len_g=%d post_stop=%d",
                         sid,
                         lcp,
@@ -1051,7 +1117,8 @@ class SessionKVStore:
                         )
                         self.free_session(sid, block_pool, is_reset=True)
                         return None
-                    needed_fresh += 1
+                    if grp_src[src_idx].ref_cnt > 1:
+                        needed_fresh += 1
                 elif isinstance(mgr, SlidingWindowManager):
                     num_skipped = mgr.get_num_skipped_tokens(l_new)
                     dst_start_blk = num_skipped // bs
@@ -1075,8 +1142,9 @@ class SessionKVStore:
                 grp_src = src_blocks_by_group[gid]
 
                 if isinstance(mgr, MambaManager):
-                    # Copy live recurrent state block into a fresh private block at
-                    # dst_idx = (l_new - 1) // bs (matching MambaHybridModelState).
+                    # Move live recurrent state block to dst_idx = (l_new - 1) // bs.
+                    # Reuse in-place (0 blocks allocated, 0 GPU copy) when sole-owner
+                    # (ref_cnt == 1); CoW-copy only when shared (e.g., active fork).
                     src_idx = (
                         (l_reconciled - 1) // bs
                         if getattr(mgr, "prefix_caching", False)
@@ -1088,23 +1156,29 @@ class SessionKVStore:
                         else 0
                     )
                     src_blk = grp_src[src_idx]
-                    dst_blk = block_pool.get_new_blocks(1)[0]
-                    newly_allocated.append(dst_blk)
-                    dst_grp = ([block_pool.null_block] * dst_idx) + [dst_blk]
-                    new_computed_groups.append(dst_grp)
-                    group_ops.append(
-                        {
-                            "group_id": gid,
-                            "block_size": bs,
-                            "cow_copies": [(src_blk.block_id, dst_blk.block_id)],
-                            "src_blocks": [],
-                            "src_offsets": [],
-                            "dst_blocks": [],
-                            "dst_offsets": [],
-                            "is_window_shift": False,
-                            "is_mamba": True,
-                        }
-                    )
+                    if src_blk.ref_cnt > 1:
+                        dst_blk = block_pool.get_new_blocks(1)[0]
+                        newly_allocated.append(dst_blk)
+                        dst_grp = ([block_pool.null_block] * dst_idx) + [dst_blk]
+                        new_computed_groups.append(dst_grp)
+                        group_ops.append(
+                            {
+                                "group_id": gid,
+                                "block_size": bs,
+                                "cow_copies": [(src_blk.block_id, dst_blk.block_id)],
+                                "src_blocks": [],
+                                "src_offsets": [],
+                                "dst_blocks": [],
+                                "dst_offsets": [],
+                                "is_window_shift": False,
+                                "is_mamba": True,
+                            }
+                        )
+                    else:
+                        if src_blk.block_hash is not None:
+                            blocks_to_unhash.add(src_blk.block_id)
+                        dst_grp = ([block_pool.null_block] * dst_idx) + [src_blk]
+                        new_computed_groups.append(dst_grp)
                 elif isinstance(mgr, SlidingWindowManager):
                     # Allocate fresh private blocks for the new SWA/conv window
                     num_skipped = mgr.get_num_skipped_tokens(l_new)

@@ -929,6 +929,22 @@ class Scheduler(SchedulerInterface):
                     ):
                         break
 
+                    # Before preempting an actively running request, evict an idle
+                    # pinned kv_session (never touching sessions in self.running) to
+                    # free GPU blocks and prevent running=1 self-preemption livelock.
+                    if self.kv_session_store.sessions:
+                        active_sids = {
+                            s
+                            for r in self.running
+                            for s in (r.kv_session_id, r.kv_fork_from_session_id)
+                            if s
+                        }
+                        if self.kv_session_store.evict_oldest_idle_session(
+                            self.kv_cache_manager.block_pool,
+                            exclude_sids=active_sids,
+                        ):
+                            continue
+
                     # The request cannot be scheduled.
                     # Preempt the lowest-priority request.
                     if self.policy == SchedulingPolicy.PRIORITY:
@@ -1626,6 +1642,24 @@ class Scheduler(SchedulerInterface):
                     # manager
                     if request.has_encoder_inputs:
                         self.encoder_cache_manager.free(request)
+
+                    # Tier-0 zero-reset relief: shed idle prefill_ckpt_blocks
+                    # immediately even while other requests are running.
+                    if self.kv_session_store.sessions:
+                        active_sids = {
+                            s
+                            for r in self.running
+                            for s in (r.kv_session_id, r.kv_fork_from_session_id)
+                            if s
+                        }
+                        for s in (request.kv_session_id, request.kv_fork_from_session_id):
+                            if s:
+                                active_sids.add(s)
+                        if self.kv_session_store.shed_idle_prefill_ckpts(
+                            self.kv_cache_manager.block_pool,
+                            exclude_sids=active_sids,
+                        ):
+                            continue
 
                     # Deadlock guard: ONLY fire on true Running==0 deadlock when
                     # nothing is running or scheduled this step.

@@ -352,7 +352,9 @@ class OpenAIServingChat(GenerateBaseServing):
         generators: list[AsyncGenerator[RequestOutput, None]] = []
         mm_token_counts: dict[str, int] | None = None
         for i, engine_input in enumerate(engine_inputs):
-            prompt_token_ids = self._extract_prompt_components(engine_input).token_ids
+            prompt_components = self._extract_prompt_components(engine_input)
+            prompt_token_ids = prompt_components.token_ids
+            prompt_text = prompt_components.text
             mm_token_counts = _get_mm_token_counts(engine_input)
 
             # If we are creating sub requests for multiple prompts, ensure that they
@@ -465,10 +467,13 @@ class OpenAIServingChat(GenerateBaseServing):
                         self.chat_template,
                         self.chat_template_content_format,
                     ).with_defaults(eff_kwargs)
-                    hf_res = self.renderer.render_hf_chat_meta(
+                    hf_res = await asyncio.to_thread(
+                        self.renderer.render_hf_chat_meta,
                         request.messages,
                         meta_params,
                         prompt_token_ids=prompt_token_ids,
+                        prompt_text=prompt_text,
+                        parsed_conversation=conversation,
                         need_offsets_for=need_offsets_for,
                         prev_cache=self._kv_session_hf_cache.get(kv_sid),
                     )

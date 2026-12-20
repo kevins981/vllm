@@ -159,6 +159,36 @@ class MuseReasoningParser(ReasoningParser):
         self._emitted_content: str = ""
         self._tool_handoff_done: bool = False
         self._marker_ids: tuple[int | None, set[int]] | None = None
+        self._prompt_open_prefix: str = ""
+
+    def adjust_initial_state_from_prompt(
+        self, prompt_token_ids: Sequence[int]
+    ) -> None:
+        """Detect a channel header already opened at the end of the prompt
+        (e.g. ``continue_final_message=True`` ending with
+        ``<|start|>assistant to=user<|message|>``). Only decodes a small
+        trailing window so long prompts incur negligible overhead.
+        """
+        if not prompt_token_ids:
+            return
+        try:
+            tail = self.model_tokenizer.decode(prompt_token_ids[-64:])
+        except Exception:
+            return
+        scoped = _current_assistant_turn(tail)
+        header_re = _CHANNEL_HEADER_RE if self._glimmer_compat else _MUSE_HEADER_RE
+        matches = list(header_re.finditer(scoped))
+        if not matches:
+            return
+        last = matches[-1]
+        after = scoped[last.end() :]
+        if _EOM in after or _EOT in after or "<|start|>" in after:
+            return
+        recipient = last.group("recipient")
+        if recipient is None:
+            self._prompt_open_prefix = "<|message|>"
+        else:
+            self._prompt_open_prefix = f"to={recipient}<|message|>"
 
     def adjust_request(
         self, request: ChatCompletionRequest | ResponsesRequest
@@ -319,7 +349,20 @@ class MuseReasoningParser(ReasoningParser):
         `reasoning_ended` is still False. Returns only the channel-classified
         `to=user` body, and only the portion not already streamed.
         """
-        _, content_body = self._classify_bodies(previous_text)
+        text_for_classify = (
+            self._prompt_open_prefix + previous_text
+            if self._prompt_open_prefix
+            else previous_text
+        )
+        _, content_body = self._classify_bodies(text_for_classify)
+        if (
+            not content_body
+            and not self._prompt_open_prefix
+            and getattr(request, "continue_final_message", False)
+            and _REASONING_OPEN not in previous_text
+            and not _CHANNEL_HEADER_RE.search(previous_text)
+        ):
+            _, content_body = self._classify_bodies(f"to=user<|message|>{previous_text}")
         remainder = content_body[len(self._emitted_content) :]
         return remainder or None
 
@@ -406,7 +449,12 @@ class MuseReasoningParser(ReasoningParser):
             remainder = self._tool_channel_remainder(current_text)
             if remainder:
                 prefix = current_text[: -len(remainder)]
-                reasoning, content = self._classify_bodies(prefix)
+                prefix_for_classify = (
+                    self._prompt_open_prefix + prefix
+                    if self._prompt_open_prefix
+                    else prefix
+                )
+                reasoning, content = self._classify_bodies(prefix_for_classify)
                 reasoning = reasoning[len(self._emitted_reasoning) :]
                 content = content[len(self._emitted_content) :]
                 # A transition batch may contain commentary and several messages.
@@ -418,7 +466,12 @@ class MuseReasoningParser(ReasoningParser):
                     pending += f"to=commentary<|message|>{content}<|eom|>"
                 self._tool_handoff_done = True
                 return DeltaMessage(content=pending + remainder)
-        curr_reason, curr_content = self._classify_bodies(current_text)
+        text_for_classify = (
+            self._prompt_open_prefix + current_text
+            if self._prompt_open_prefix
+            else current_text
+        )
+        curr_reason, curr_content = self._classify_bodies(text_for_classify)
         reasoning_delta = ""
         if curr_reason.startswith(self._emitted_reasoning) and len(curr_reason) > len(
             self._emitted_reasoning
